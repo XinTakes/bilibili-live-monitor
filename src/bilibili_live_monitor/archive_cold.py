@@ -128,7 +128,7 @@ def candidate(item, cutoff):
     if (item['action'] == 'skip' and source.is_file() and not archive_path(source).exists()
             and item.get('reason') not in {'referenced_by_unfinished_session', 'conflicting_source_identity',
                                            'external_media', 'changed_original', 'unverified_output_exists'}
-            and file_stat(source) == item['source_stat']):
+             and file_stat(source) == {key: item['legacy_row'][key] for key in ('size', 'mtime_ns')}):
         return 'original', source
 
 

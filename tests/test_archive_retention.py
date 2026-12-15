@@ -64,9 +64,10 @@ def test_hold_added_during_validation_blocks_final_cleanup(tmp_path, monkeypatch
     source.write_bytes(b'original')
     stat = archive.file_stat(source)
     monkeypatch.setattr(archive, 'check_source', lambda *a: None)
-    monkeypatch.setattr(archive, 'archive_receipt', lambda *a: {'source_stat': stat, 'source_info': {'timestamp_max_adjustment_us': 0}})
+    monkeypatch.setattr(archive, 'archive_receipt', lambda *a: {
+        'source_stat': stat, 'legacy_row': stat, 'source_info': {'timestamp_max_adjustment_us': 0}})
     monkeypatch.setattr(archive, 'verify_output', lambda *a: Path(str(source) + '.archive-retain').write_text('retain'))
     monkeypatch.setattr(archive, 'command', lambda *a, **k: pytest.fail('late hold must prevent Trash'))
     with pytest.raises(ValueError, match='显式保留'):
-        archive.cleanup({'source': str(source)})
+        archive.cleanup({'source': str(source), 'legacy_row': stat})
     assert source.is_file()

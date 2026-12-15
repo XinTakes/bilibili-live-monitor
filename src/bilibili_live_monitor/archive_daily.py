@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import archive_cold
 from . import recording_archive as archive
-from .archive_media import archived_input, file_stat
+from .archive_media import archived_input, file_stat, manifest_identity
 from .live_share import atomic_json
 
 
@@ -40,8 +40,7 @@ def plan(roots):
         item['workflows'] = sorted({ref[0] for ref in refs})
         if any(stage != 'completed' for _, stage, _ in refs):
             item.update(action='skip', reason='referenced_by_unfinished_session')
-        elif any({key: row[key] for key in ('size', 'mtime_ns')} != item['source_stat']
-                 or row.get('sha256') != item['legacy_row'].get('sha256') for _, _, row in refs):
+        elif any(manifest_identity(row) != manifest_identity(item['legacy_row']) for _, _, row in refs):
             item.update(action='skip', reason='conflicting_source_identity')
     return list(items.values())
 
