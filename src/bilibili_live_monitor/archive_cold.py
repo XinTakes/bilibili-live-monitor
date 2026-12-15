@@ -190,7 +190,8 @@ def main():
         count, byte_count = 0, 0
         cutoff = time.time() - 7 * 86400
         for item in plan(roots):
-            if not any(Path(w).parent.name == args.session for w in item['workflows']):
+            if (item.get('reason') == 'symlink_source'
+                    or not any(Path(w).parent.name == args.session for w in item['workflows'])):
                 continue
             source = item['source']
             if args.action == 'offload':
@@ -202,6 +203,8 @@ def main():
                 if args.execute:
                     offload(item, selected, args.ledger, ledger, args.volume, device)
             else:
+                if Path(source).resolve() != Path(source):
+                    raise ValueError('refusing to restore through a symlink')
                 entry = ledger['files'].get(source)
                 if (not entry or entry['source_stat'] != item['source_stat']
                         or entry['source_sha256'] != item['legacy_row'].get('sha256')):
