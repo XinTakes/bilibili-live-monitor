@@ -262,10 +262,10 @@ def _room_medal_guard(
     medal_ruid: int | None,
     anchor_uid: int | None,
 ) -> int | None:
-    """仅当勋章归属主播与当前房主播一致（或未知本房主播）时，才把勋章自带的大航海等级视作本房大航海。"""
-    if medal_guard is None:
+    """仅当本房主播与勋章归属主播均明确且一致时，才把勋章自带的大航海等级视作本房大航海。"""
+    if medal_guard is None or anchor_uid is None or medal_ruid is None:
         return None
-    if anchor_uid is not None and medal_ruid is not None and medal_ruid != anchor_uid:
+    if medal_ruid != anchor_uid:
         return None
     return medal_guard
 
@@ -630,12 +630,21 @@ def extract_raw_gift_clues(
                     prev['uname'] = u_name
                 if u_wealth:
                     prev['wealth_level'] = max(prev.get('wealth_level', 0), u_wealth)
-                for mk, mv in medal.items():
-                    if mv is not None and prev.get(mk) is None:
-                        prev[mk] = mv
-                for mk, mv in worn_medal.items():
-                    if mv is not None and prev.get(mk) is None:
-                        prev[mk] = mv
+                # 展示牌与佩戴牌各自按完整快照写入，避免不同连击包跨主播拼接字段。
+                if not prev.get('_has_display_medal') and (
+                    medal['medal_ruid'] or medal['medal_name'] or medal['medal_level']
+                ):
+                    prev['_has_display_medal'] = True
+                    for mk in ('medal_ruid', 'medal_room_id', 'medal_name', 'medal_level', 'medal_guard'):
+                        prev[mk] = medal[mk]
+                if not prev.get('_has_worn_medal') and (
+                    worn_medal['worn_medal_ruid'] or worn_medal['worn_medal_name'] or worn_medal['worn_medal_level']
+                ):
+                    prev['_has_worn_medal'] = True
+                    for mk in (
+                        'worn_medal_ruid', 'worn_medal_name', 'worn_medal_level', 'worn_medal_guard_level'
+                    ):
+                        prev[mk] = worn_medal[mk]
 
     for row in raw_rows:
         if len(row) == 4:
@@ -715,6 +724,28 @@ def extract_raw_gift_clues(
                 eff_uid = None if mystery else (base_uid or c_uid or combo_extra.get('raw_uid'))
                 eff_md5 = None if mystery else (c_md5 or combo_extra.get('clue_md5') or (uid_md5(eff_uid) if eff_uid else None))
                 eff_face = None if mystery else (base_face or combo_extra.get('clue_face_sha1'))
+                has_own_display = bool(medal_ruid or medal_name or medal_level)
+                if has_own_display:
+                    eff_medal_ruid, eff_medal_room_id = medal_ruid, medal_room_id
+                    eff_medal_name, eff_medal_level = medal_name, medal_level
+                    eff_guard = guard
+                else:
+                    eff_medal_ruid = combo_extra.get('medal_ruid')
+                    eff_medal_room_id = combo_extra.get('medal_room_id')
+                    eff_medal_name = combo_extra.get('medal_name')
+                    eff_medal_level = combo_extra.get('medal_level')
+                    eff_guard = guard or _room_medal_guard(
+                        combo_extra.get('medal_guard'), eff_medal_ruid, anchor_uid,
+                    )
+                has_own_worn = bool(worn_medal_ruid or worn_medal_name or worn_medal_level)
+                if has_own_worn:
+                    eff_worn_ruid, eff_worn_name = worn_medal_ruid, worn_medal_name
+                    eff_worn_level, eff_worn_guard = worn_medal_level, worn_medal_guard_level
+                else:
+                    eff_worn_ruid = combo_extra.get('worn_medal_ruid')
+                    eff_worn_name = combo_extra.get('worn_medal_name')
+                    eff_worn_level = combo_extra.get('worn_medal_level')
+                    eff_worn_guard = combo_extra.get('worn_medal_guard_level')
                 num = int(item.num or 1)
                 price = int(item.price) if item.HasField('price') else None
                 total_coin = int(item.total_coin) if item.HasField('total_coin') else None
@@ -741,19 +772,15 @@ def extract_raw_gift_clues(
                     'clue_md5': eff_md5,
                     'clue_face_sha1': eff_face,
                     'wealth_level': wealth or combo_extra.get('wealth_level'),
-                    'guard_level': guard or _room_medal_guard(
-                        combo_extra.get('medal_guard'),
-                        medal_ruid or combo_extra.get('medal_ruid'),
-                        anchor_uid,
-                    ),
-                    'medal_ruid': medal_ruid or combo_extra.get('medal_ruid'),
-                    'medal_room_id': medal_room_id or combo_extra.get('medal_room_id'),
-                    'medal_name': medal_name or combo_extra.get('medal_name'),
-                    'medal_level': medal_level or combo_extra.get('medal_level'),
-                    'worn_medal_ruid': worn_medal_ruid or combo_extra.get('worn_medal_ruid'),
-                    'worn_medal_name': worn_medal_name or combo_extra.get('worn_medal_name'),
-                    'worn_medal_level': worn_medal_level or combo_extra.get('worn_medal_level'),
-                    'worn_medal_guard_level': worn_medal_guard_level or combo_extra.get('worn_medal_guard_level'),
+                    'guard_level': eff_guard,
+                    'medal_ruid': eff_medal_ruid,
+                    'medal_room_id': eff_medal_room_id,
+                    'medal_name': eff_medal_name,
+                    'medal_level': eff_medal_level,
+                    'worn_medal_ruid': eff_worn_ruid,
+                    'worn_medal_name': eff_worn_name,
+                    'worn_medal_level': eff_worn_level,
+                    'worn_medal_guard_level': eff_worn_guard,
                     'gift_id': str(item.gift_id),
                     'gift_name': clean_uname(item.gift_name),
                     'blind_orig_name': clean_uname(blind_dict['original_gift_name']) if blind_dict else None,
@@ -805,7 +832,32 @@ def extract_raw_gift_clues(
             worn_medal = _extract_worn_medal_dict(data.get('medal_info'))
             tid_raw = data.get('tid')
             tid = str(tid_raw) if isinstance(tid_raw, (int, str)) and str(tid_raw) not in ('', '0') else None
-            eff_medal_ruid = medal['medal_ruid'] or combo_extra.get('medal_ruid')
+            has_own_display = bool(medal['medal_ruid'] or medal['medal_name'] or medal['medal_level'])
+            if has_own_display:
+                eff_medal_ruid = medal['medal_ruid']
+                eff_medal_room_id = medal['medal_room_id']
+                eff_medal_name = medal['medal_name']
+                eff_medal_level = medal['medal_level']
+                eff_medal_guard = medal['medal_guard']
+            else:
+                eff_medal_ruid = combo_extra.get('medal_ruid')
+                eff_medal_room_id = combo_extra.get('medal_room_id')
+                eff_medal_name = combo_extra.get('medal_name')
+                eff_medal_level = combo_extra.get('medal_level')
+                eff_medal_guard = combo_extra.get('medal_guard')
+            has_own_worn = bool(
+                worn_medal['worn_medal_ruid'] or worn_medal['worn_medal_name'] or worn_medal['worn_medal_level']
+            )
+            if has_own_worn:
+                eff_worn_ruid = worn_medal['worn_medal_ruid']
+                eff_worn_name = worn_medal['worn_medal_name']
+                eff_worn_level = worn_medal['worn_medal_level']
+                eff_worn_guard = worn_medal['worn_medal_guard_level']
+            else:
+                eff_worn_ruid = combo_extra.get('worn_medal_ruid')
+                eff_worn_name = combo_extra.get('worn_medal_name')
+                eff_worn_level = combo_extra.get('worn_medal_level')
+                eff_worn_guard = combo_extra.get('worn_medal_guard_level')
             clue = {
                 'raw_id': raw_id,
                 'event_ts': ev_ts,
@@ -818,22 +870,16 @@ def extract_raw_gift_clues(
                 'wealth_level': None if mystery else (u_wealth or combo_extra.get('wealth_level') or None),
                 'guard_level': (
                     valid_guard_level(data.get('guard_level'))
-                    or _room_medal_guard(
-                        medal['medal_guard'] or combo_extra.get('medal_guard'),
-                        eff_medal_ruid,
-                        anchor_uid,
-                    )
+                    or _room_medal_guard(eff_medal_guard, eff_medal_ruid, anchor_uid)
                 ),
                 'medal_ruid': eff_medal_ruid,
-                'medal_room_id': medal['medal_room_id'] or combo_extra.get('medal_room_id'),
-                'medal_name': medal['medal_name'] or combo_extra.get('medal_name'),
-                'medal_level': medal['medal_level'] or combo_extra.get('medal_level'),
-                'worn_medal_ruid': worn_medal['worn_medal_ruid'] or combo_extra.get('worn_medal_ruid'),
-                'worn_medal_name': worn_medal['worn_medal_name'] or combo_extra.get('worn_medal_name'),
-                'worn_medal_level': worn_medal['worn_medal_level'] or combo_extra.get('worn_medal_level'),
-                'worn_medal_guard_level': (
-                    worn_medal['worn_medal_guard_level'] or combo_extra.get('worn_medal_guard_level')
-                ),
+                'medal_room_id': eff_medal_room_id,
+                'medal_name': eff_medal_name,
+                'medal_level': eff_medal_level,
+                'worn_medal_ruid': eff_worn_ruid,
+                'worn_medal_name': eff_worn_name,
+                'worn_medal_level': eff_worn_level,
+                'worn_medal_guard_level': eff_worn_guard,
                 'gift_id': str(data.get('giftId', '')),
                 'gift_name': clean_uname(data.get('giftName')),
                 'blind_orig_name': clean_uname(blind_dict.get('original_gift_name')) if blind_dict else None,

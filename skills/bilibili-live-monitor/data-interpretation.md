@@ -296,22 +296,23 @@ WHERE a.room_id = '123456'
 ORDER BY (a.paid_milli_total + b.paid_milli_total) DESC;
 ```
 
-### 范式 4：实测区分真·开外牌房与闭外牌房，并查看观众全站真实佩戴牌
+### 范式 4：实测区分开外牌房与未观测到外牌的闭外牌房，并查看观众全站真实佩戴牌
 
-在同时存在 v2 历史场次与 v3 新场次的混合库中，直接用 `danmaku` / `entry` 的展示勋章即可可靠判断房间是否真开外牌；要追查观众在闭外牌房送礼时实际佩戴的外站本家牌，查询 `worn_medal_*`（v3）：
+在同时存在 v2 历史场次与 v3 新场次的混合库中，直接用非礼物展示事件（`danmaku` / `entry` / `like`）即可按与 v3 数仓一致的口径区分是否观测到外房展示牌（`ext_display_events = 0` 表示已确认闭外牌或当前样本尚未出现外牌观众）；要追查观众在闭外牌房送礼时实际佩戴的外站本家牌，查询 `worn_medal_*`（v3）：
 
 ```sql
--- 1) 按非礼物互动实测各房间是否真允许公屏展示外房勋章
+-- 1) 按非礼物互动实测各房间是否观测到公屏外房勋章（与 v3 allows_ext_medal 口径对齐）
 SELECT
     r.room_id,
     r.room_label,
     r.allows_ext_medal,
-    SUM(CASE WHEN e.medal_ruid = r.anchor_uid THEN 1 ELSE 0 END) AS own_display_events,
-    SUM(CASE WHEN e.medal_ruid IS NOT NULL AND r.anchor_uid IS NOT NULL AND e.medal_ruid != r.anchor_uid THEN 1 ELSE 0 END) AS ext_display_events
+    SUM(CASE WHEN r.anchor_uid IS NOT NULL AND e.medal_ruid = r.anchor_uid THEN 1 ELSE 0 END) AS own_display_events,
+    SUM(CASE WHEN e.medal_ruid IS NOT NULL AND r.anchor_uid IS NOT NULL AND e.medal_ruid != r.anchor_uid THEN 1 ELSE 0 END) AS ext_display_events,
+    COUNT(DISTINCT e.medal_ruid) AS distinct_display_ruids
 FROM dim_rooms r
 JOIN fact_events e
   ON e.room_id = r.room_id
- AND e.kind IN ('danmaku', 'entry')
+ AND e.kind IN ('danmaku', 'entry', 'like')
 GROUP BY r.room_id, r.room_label, r.allows_ext_medal
 ORDER BY ext_display_events DESC;
 

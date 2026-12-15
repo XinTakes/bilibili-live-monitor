@@ -165,57 +165,6 @@ CREATE INDEX IF NOT EXISTS idx_events_md5 ON fact_events(clue_md5) WHERE clue_md
 CREATE INDEX IF NOT EXISTS idx_events_face ON fact_events(clue_face_sha1) WHERE clue_face_sha1 IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_crc32 ON fact_events(room_id, clue_crc32) WHERE clue_crc32 IS NOT NULL;
 
-DROP VIEW IF EXISTS v_resolved_events;
-CREATE VIEW v_resolved_events AS
-SELECT
-    e.*,
-    CASE
-        WHEN e.is_mystery = 1 THEN NULL
-        WHEN e.inference_method = 'blind_box_first_rank_window' THEN NULL
-        ELSE COALESCE(e.raw_uid, u_md5.uid, e.resolved_crc32_uid, u_face_user.uid, e.inferred_uid)
-    END AS resolved_uid,
-    CASE
-        WHEN e.is_mystery = 1 THEN 'mystery:' || e.session_key || ':' || e.event_seq
-        WHEN e.inference_method = 'blind_box_first_rank_window' THEN 'anon:' || e.session_key || ':' || e.event_seq
-        WHEN COALESCE(e.raw_uid, u_md5.uid, e.resolved_crc32_uid, u_face_user.uid, e.inferred_uid) IS NOT NULL
-            THEN 'uid:' || COALESCE(e.raw_uid, u_md5.uid, e.resolved_crc32_uid, u_face_user.uid, e.inferred_uid)
-        WHEN e.clue_md5 IS NOT NULL THEN 'md5:' || e.clue_md5
-        WHEN e.clue_crc32 IS NOT NULL
-            THEN 'crc32:' || e.room_id || ':' || e.clue_crc32 || COALESCE(':' || e.clue_first_char, '')
-        ELSE 'anon:' || e.session_key || ':' || e.event_seq
-    END AS actor_key,
-    CASE
-        WHEN e.is_mystery = 1 THEN 'mystery'
-        WHEN e.inference_method = 'blind_box_first_rank_window' THEN 'unresolved'
-        WHEN e.raw_uid IS NOT NULL THEN 'native_uid'
-        WHEN u_md5.uid IS NOT NULL THEN 'global_md5'
-        WHEN e.resolved_crc32_uid IS NOT NULL THEN 'crc32_first_char'
-        WHEN u_face_user.uid IS NOT NULL THEN 'unique_face'
-        WHEN e.inferred_uid IS NOT NULL THEN COALESCE(e.inference_method, 'inferred')
-        WHEN e.crc32_status = 'ambiguous_crc32' THEN 'ambiguous_crc32'
-        WHEN e.clue_md5 IS NOT NULL THEN 'unresolved_md5_pseudonym'
-        ELSE 'unresolved'
-    END AS resolution_basis
-FROM fact_events e
-LEFT JOIN dim_users u_md5
-    ON e.is_mystery = 0 AND e.raw_uid IS NULL AND e.clue_md5 = u_md5.uid_md5
-LEFT JOIN v_unique_face_uid u_face
-    ON e.is_mystery = 0
-   AND e.raw_uid IS NULL
-   AND u_md5.uid IS NULL
-   AND (e.kind != 'danmaku' OR e.resolved_crc32_uid IS NULL)
-   AND e.clue_face_sha1 = u_face.face_sha1
-LEFT JOIN dim_users u_face_user
-    ON u_face.uid = u_face_user.uid
-   AND (
-       e.kind != 'danmaku'
-       OR (e.clue_crc32 IS NOT NULL AND e.clue_crc32 = u_face_user.uid_crc32)
-       OR (
-           e.clue_crc32 IS NULL
-           AND (e.clue_first_char IS NULL OR u_face_user.first_char IS NULL OR e.clue_first_char = u_face_user.first_char)
-       )
-   );
-
 CREATE TABLE IF NOT EXISTS fact_room_metrics (
     session_key       TEXT NOT NULL REFERENCES dim_sessions(session_key) ON DELETE CASCADE,
     minute_ts         INTEGER NOT NULL,
@@ -287,6 +236,59 @@ CREATE TABLE IF NOT EXISTS dim_up_profiles (
     top_partition     TEXT,
     updated_ts        REAL
 );
+"""
+
+V_RESOLVED_EVENTS_DDL = """
+DROP VIEW IF EXISTS v_resolved_events;
+CREATE VIEW v_resolved_events AS
+SELECT
+    e.*,
+    CASE
+        WHEN e.is_mystery = 1 THEN NULL
+        WHEN e.inference_method = 'blind_box_first_rank_window' THEN NULL
+        ELSE COALESCE(e.raw_uid, u_md5.uid, e.resolved_crc32_uid, u_face_user.uid, e.inferred_uid)
+    END AS resolved_uid,
+    CASE
+        WHEN e.is_mystery = 1 THEN 'mystery:' || e.session_key || ':' || e.event_seq
+        WHEN e.inference_method = 'blind_box_first_rank_window' THEN 'anon:' || e.session_key || ':' || e.event_seq
+        WHEN COALESCE(e.raw_uid, u_md5.uid, e.resolved_crc32_uid, u_face_user.uid, e.inferred_uid) IS NOT NULL
+            THEN 'uid:' || COALESCE(e.raw_uid, u_md5.uid, e.resolved_crc32_uid, u_face_user.uid, e.inferred_uid)
+        WHEN e.clue_md5 IS NOT NULL THEN 'md5:' || e.clue_md5
+        WHEN e.clue_crc32 IS NOT NULL
+            THEN 'crc32:' || e.room_id || ':' || e.clue_crc32 || COALESCE(':' || e.clue_first_char, '')
+        ELSE 'anon:' || e.session_key || ':' || e.event_seq
+    END AS actor_key,
+    CASE
+        WHEN e.is_mystery = 1 THEN 'mystery'
+        WHEN e.inference_method = 'blind_box_first_rank_window' THEN 'unresolved'
+        WHEN e.raw_uid IS NOT NULL THEN 'native_uid'
+        WHEN u_md5.uid IS NOT NULL THEN 'global_md5'
+        WHEN e.resolved_crc32_uid IS NOT NULL THEN 'crc32_first_char'
+        WHEN u_face_user.uid IS NOT NULL THEN 'unique_face'
+        WHEN e.inferred_uid IS NOT NULL THEN COALESCE(e.inference_method, 'inferred')
+        WHEN e.crc32_status = 'ambiguous_crc32' THEN 'ambiguous_crc32'
+        WHEN e.clue_md5 IS NOT NULL THEN 'unresolved_md5_pseudonym'
+        ELSE 'unresolved'
+    END AS resolution_basis
+FROM fact_events e
+LEFT JOIN dim_users u_md5
+    ON e.is_mystery = 0 AND e.raw_uid IS NULL AND e.clue_md5 = u_md5.uid_md5
+LEFT JOIN v_unique_face_uid u_face
+    ON e.is_mystery = 0
+   AND e.raw_uid IS NULL
+   AND u_md5.uid IS NULL
+   AND (e.kind != 'danmaku' OR e.resolved_crc32_uid IS NULL)
+   AND e.clue_face_sha1 = u_face.face_sha1
+LEFT JOIN dim_users u_face_user
+    ON u_face.uid = u_face_user.uid
+   AND (
+       e.kind != 'danmaku'
+       OR (e.clue_crc32 IS NOT NULL AND e.clue_crc32 = u_face_user.uid_crc32)
+       OR (
+           e.clue_crc32 IS NULL
+           AND (e.clue_first_char IS NULL OR u_face_user.first_char IS NULL OR e.clue_first_char = u_face_user.first_char)
+       )
+   );
 """
 
 _IDENTITY_COMMANDS = (
@@ -382,7 +384,6 @@ def open_warehouse(path: Path) -> sqlite3.Connection:
     if 'extractor_version' not in cur_cols:
         conn.execute('ALTER TABLE meta_source_cursors ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1')
     ev_cols = {row[1] for row in conn.execute('PRAGMA table_info(fact_events)')}
-    ev_migrated = False
     for col_name, col_type in (
         ('worn_medal_ruid', 'INTEGER'),
         ('worn_medal_name', 'TEXT'),
@@ -391,7 +392,6 @@ def open_warehouse(path: Path) -> sqlite3.Connection:
     ):
         if col_name not in ev_cols:
             conn.execute(f'ALTER TABLE fact_events ADD COLUMN {col_name} {col_type}')
-            ev_migrated = True
     pres_cols = {row[1] for row in conn.execute('PRAGMA table_info(fact_session_presence)')}
     for col_name, col_type in (
         ('worn_medal_ruid', 'INTEGER'),
@@ -401,11 +401,8 @@ def open_warehouse(path: Path) -> sqlite3.Connection:
     ):
         if col_name not in pres_cols:
             conn.execute(f'ALTER TABLE fact_session_presence ADD COLUMN {col_name} {col_type}')
-    if ev_migrated:
-        # 迁移老库新增列后重建视图，确保 SELECT e.* 立即包含新增的全站佩戴勋章列。
-        view_sql_start = WAREHOUSE_DDL.index('DROP VIEW IF EXISTS v_resolved_events;')
-        view_sql_end = WAREHOUSE_DDL.index('\n\nCREATE TABLE IF NOT EXISTS fact_room_metrics')
-        conn.executescript(WAREHOUSE_DDL[view_sql_start:view_sql_end])
+    # 所有表列迁移完成后统一创建/刷新视图，避免重复 DDL 与字符串切片依赖。
+    conn.executescript(V_RESOLVED_EVENTS_DDL)
     conn.execute('PRAGMA foreign_keys = ON')
     return conn
 
@@ -1442,46 +1439,6 @@ def _ingest_completed_session(
                     for idx, ev in enumerate(norm_events)
                 ],
             )
-        # 场次入库/重入后按本房全量非礼物互动事件重算 allows_ext_medal，自动清除旧版 v2 遗留的虚高 1。
-        if known_anchor:
-            room_has_ext = wh.execute(
-                """
-                SELECT 1 FROM fact_events
-                WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
-                  AND medal_ruid IS NOT NULL AND medal_ruid != ?
-                LIMIT 1
-                """,
-                (canonical_room_id, known_anchor),
-            ).fetchone() is not None
-        else:
-            room_has_ext = (
-                wh.execute(
-                    """
-                    SELECT COUNT(DISTINCT medal_ruid) FROM fact_events
-                    WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
-                      AND medal_ruid IS NOT NULL
-                    """,
-                    (canonical_room_id,),
-                ).fetchone()[0]
-                >= 2
-            )
-        if not room_has_ext:
-            alias_list = sorted(self_room_aliases)
-            alias_ph = ','.join('?' for _ in alias_list)
-            room_has_ext = wh.execute(
-                f"""
-                SELECT 1 FROM fact_events
-                WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
-                  AND medal_room_id IS NOT NULL AND medal_room_id != ''
-                  AND medal_room_id NOT IN ({alias_ph})
-                LIMIT 1
-                """,
-                (canonical_room_id, *alias_list),
-            ).fetchone() is not None
-        wh.execute(
-            'UPDATE dim_rooms SET allows_ext_medal = ? WHERE room_id = ?',
-            (1 if room_has_ext else 0, canonical_room_id),
-        )
         if metric_rows:
             wh.executemany(
                 """
@@ -1697,6 +1654,60 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
         'ambiguous_danmaku_groups': ambiguous_groups,
         'presence_rows': presence_rows,
     }
+
+
+def _recompute_rooms_allows_ext_medal(wh: sqlite3.Connection, room_ids: set[str]) -> None:
+    """在房间归并与事件迁移完成后，按最终规范房间的全量非礼物互动重算 allows_ext_medal。"""
+    if not room_ids:
+        return
+    with wh:
+        for rid in sorted(room_ids):
+            row = wh.execute(
+                'SELECT anchor_uid, short_room_id FROM dim_rooms WHERE room_id = ?',
+                (rid,),
+            ).fetchone()
+            if row is None:
+                continue
+            anchor_uid, short_rid = row
+            if anchor_uid:
+                has_ext = wh.execute(
+                    """
+                    SELECT 1 FROM fact_events
+                    WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                      AND medal_ruid IS NOT NULL AND medal_ruid != ?
+                    LIMIT 1
+                    """,
+                    (rid, anchor_uid),
+                ).fetchone() is not None
+            else:
+                has_ext = (
+                    wh.execute(
+                        """
+                        SELECT COUNT(DISTINCT medal_ruid) FROM fact_events
+                        WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                          AND medal_ruid IS NOT NULL
+                        """,
+                        (rid,),
+                    ).fetchone()[0]
+                    >= 2
+                )
+            if not has_ext:
+                aliases = sorted({x for x in (rid, short_rid, '0') if x})
+                ph = ','.join('?' for _ in aliases)
+                has_ext = wh.execute(
+                    f"""
+                    SELECT 1 FROM fact_events
+                    WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                      AND medal_room_id IS NOT NULL AND medal_room_id != ''
+                      AND medal_room_id NOT IN ({ph})
+                    LIMIT 1
+                    """,
+                    (rid, *aliases),
+                ).fetchone() is not None
+            wh.execute(
+                'UPDATE dim_rooms SET allows_ext_medal = ? WHERE room_id = ?',
+                (1 if has_ext else 0, rid),
+            )
 
 
 def _reconcile_rooms_and_metadata(
@@ -2015,6 +2026,7 @@ def sync_warehouse(
             'ingested_room_metric_rows': 0,
             'ingested_cohost_intervals': 0,
         }
+        ingested_session_keys: list[str] = []
         for root in session_roots or []:
             root_path = Path(root)
             for entry in sorted(root_path.iterdir()):
@@ -2036,12 +2048,23 @@ def sync_warehouse(
                 if status == 'refreshed_talk_transcript':
                     session_stats['refreshed_talk_rows'] += res['transcripts']
                 if status == 'ingested':
+                    ingested_session_keys.append(res['session_key'])
                     session_stats['ingested_transcripts'] += res['transcripts']
                     session_stats['ingested_events'] += res['events']
                     session_stats['ingested_room_metric_rows'] += res['room_metric_rows']
                     session_stats['ingested_cohost_intervals'] += res['cohost_intervals']
 
         room_reconciliation = _reconcile_rooms_and_metadata(wh, registry=registry)
+        if ingested_session_keys:
+            sk_ph = ','.join('?' for _ in ingested_session_keys)
+            affected_rooms = {
+                str(r[0])
+                for r in wh.execute(
+                    f'SELECT DISTINCT room_id FROM dim_sessions WHERE session_key IN ({sk_ph})',
+                    ingested_session_keys,
+                ).fetchall()
+            }
+            _recompute_rooms_allows_ext_medal(wh, affected_rooms)
 
         any_growth = any(r['touched_users'] > 0 or r['touched_faces'] > 0 for r in source_reports)
         presence_stale = wh.execute(
