@@ -36,6 +36,8 @@ def plan(roots):
             if source not in items:
                 items[source] = item
     for source, item in items.items():
+        if item.get('reason') == 'symlink_source':
+            continue
         refs = references[source]
         item['workflows'] = sorted({ref[0] for ref in refs})
         if any(stage != 'completed' for _, stage, _ in refs):

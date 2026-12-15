@@ -135,6 +135,15 @@ def test_replacement_invalidates_skip_even_with_preserved_mtime(tmp_path, monkey
         archive.check_source(item)
 
 
+def test_archive_does_not_follow_symlink_to_another_recording(tmp_path):
+    root, source, _ = fixture(tmp_path)
+    other = source.with_name('other.mkv')
+    source.rename(other)
+    source.symlink_to(other)
+    item = archive_daily.plan([root])[0]
+    assert (item['action'], item['reason']) == ('skip', 'symlink_source')
+
+
 def test_archive_fallback_preserves_original_identity_and_scan(tmp_path, monkeypatch):
     root, source, row = fixture(tmp_path)
     target = accepted(source, row)
@@ -220,6 +229,24 @@ def test_cleanup_restores_replacement_if_it_lands_at_retirement(tmp_path, monkey
     monkeypatch.setattr(type(source), 'rename', replace_just_before_rename)
     monkeypatch.setattr(archive, 'command', lambda *_: pytest.fail('trashed a replacement'))
     with pytest.raises(ValueError, match='回收时改变'):
+        archive.cleanup(item)
+    assert source.read_bytes() == b'repaired video'
+
+
+def test_cleanup_rejects_in_place_rewrite_with_preserved_mtime(tmp_path, monkeypatch):
+    root, source, row = fixture(tmp_path)
+    accepted(source, row)
+    item = archive.inventory(root)[0]
+    receipt = media.receipt_path(source)
+    saved = json.loads(receipt.read_text())
+    saved.update(source_inode=item['source_inode'], input_sha256=row['sha256'])
+    receipt.write_text(json.dumps(saved))
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    monkeypatch.setattr(archive, 'verify_output', lambda *_: {})
+    monkeypatch.setattr(archive, 'command', lambda *_: pytest.fail('trashed a rewritten source'))
+    source.write_bytes(b'repaired video')
+    os.utime(source, ns=(row['mtime_ns'], row['mtime_ns']))
+    with pytest.raises(ValueError, match='原片指纹'):
         archive.cleanup(item)
     assert source.read_bytes() == b'repaired video'
 

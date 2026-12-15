@@ -51,7 +51,7 @@ def volume_device(volume, uuid):
 
 def cold_status(item, ledger, volume=None, device=None):
     """Recognize a receipt only for the same source identity and compatible inventory."""
-    if item.get('reason') in {'referenced_by_unfinished_session', 'conflicting_source_identity'}:
+    if item.get('reason') in {'referenced_by_unfinished_session', 'conflicting_source_identity', 'symlink_source'}:
         return
     source = item['source']
     entry = ledger['files'].get(source)
@@ -127,7 +127,7 @@ def candidate(item, cutoff):
         return 'archive', archived_input(item['legacy_row'])
     if (item['action'] == 'skip' and source.is_file() and not archive_path(source).exists()
             and item.get('reason') not in {'referenced_by_unfinished_session', 'conflicting_source_identity',
-                                           'external_media', 'changed_original', 'unverified_output_exists'}
+                                           'external_media', 'symlink_source', 'unverified_output_exists'}
              and file_stat(source) == {key: item['legacy_row'][key] for key in ('size', 'mtime_ns')}):
         return 'original', source
 

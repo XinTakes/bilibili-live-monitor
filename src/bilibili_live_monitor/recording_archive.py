@@ -202,16 +202,19 @@ def inventory(root, session_ids=()):
             continue
         recording_root = Path(config['recording_root']).resolve()
         for row in json.loads(manifest.read_text()).get('rows', []):
-            source = Path(row['path']).resolve()
+            source = Path(os.path.abspath(row['path']))
+            canonical = source.resolve()
             if source in items:
                 items[source]['sessions'].append(directory.name)
                 continue
             item = {'source': str(source), 'output': str(archive_path(source)), 'sessions': [directory.name],
                     'source_stat': {key: row[key] for key in ('size', 'mtime_ns')}, 'duration': row.get('duration_sec'),
                     'action': 'encode', 'config': str(config_path), 'workflow': str(state_path), 'legacy_row': row}
-            refs = references[str(source)]
+            refs = references[str(canonical)]
             item['workflows'] = sorted({ref[0] for ref in refs})
-            if any(stage != 'completed' for _, stage, _ in refs):
+            if source != canonical:
+                item.update(action='skip', reason='symlink_source')
+            elif any(stage != 'completed' for _, stage, _ in refs):
                 item.update(action='skip', reason='referenced_by_unfinished_session')
             elif any(manifest_identity(ref_row) != manifest_identity(row) for _, _, ref_row in refs):
                 item.update(action='skip', reason='conflicting_source_identity')
@@ -352,6 +355,8 @@ def _encode(item, lock_fd, *, scratch_dir=None):
                      '-tag:v', 'hvc1', str(temporary)],
                 pass_fds=(lock_fd,) if isinstance(lock_fd, int) else tuple(lock_fd))
         output_info = verify_output(source_info, temporary)
+        if source_digest(source) != input_sha:
+            raise ValueError('转码期间原片内容改变，保留原片')
         check_source(item)
         if temporary.stat().st_size >= source.stat().st_size:
             raise ArchiveSkip('no_size_saving', '成品没有变小，保留原片')
@@ -417,10 +422,9 @@ def cleanup(item, *, permanent=False):
         if (any(current[key] != item[key] for key in current if key in item)
                 or any(current[key] != saved[key] for key in current if key in saved)):
             raise ValueError('原片在回收时改变，保留原片')
-        if 'source_inode' not in saved:
-            expected = saved.get('input_sha256') or saved['legacy_row'].get('sha256')
-            if not expected or source_digest(held) != expected:
-                raise ValueError('旧回执无法核对原片指纹，保留原片')
+        expected = saved.get('input_sha256') or saved['legacy_row'].get('sha256')
+        if not expected or source_digest(held) != expected:
+            raise ValueError('原片指纹与归档回执不符，保留原片')
         if original_retained(source):
             raise ValueError('原片有显式保留标记，禁止删除或Trash')
         if permanent:
