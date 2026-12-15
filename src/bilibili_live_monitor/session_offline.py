@@ -71,13 +71,13 @@ def assign_wall_starts(rows, segment_seconds, cutoff):
             mt_ns = row.get('mtime_ns')
             if (row.get('size', 0) > 0 and row.get('sealed') == 'sealed_readable'
                     and not row.get('recovery_original_identity')
-                    and dur is not None and dur > 0 and mt_ns):
+                    and dur is not None and dur >= 10.0 and mt_ns):
                 mt = mt_ns / 1e9
                 if mt <= cutoff + 60.0 and mt - float(dur) >= run_start - 30.0:
                     sealed_pts.append((mt, float(dur)))
-        # 至少 2 个实时封口片段且相邻封口间隔满足按时长比例兜底的正下限，防止短尾段让批量复制文件误过校验。
+        # 至少 2 个 >=10s 的实时封口片段且相邻封口间隔满足按时长比例兜底的正下限，既防短尾段误拒整组，也防批量复制误过校验。
         live_paced = len(sealed_pts) >= 2 and all(
-            b_dur >= 10.0 and (b_mt - a_mt) >= max(b_dur * 0.5, b_dur - 15.0)
+            (b_mt - a_mt) >= max(b_dur * 0.5, b_dur - 15.0)
             for (a_mt, _), (b_mt, b_dur) in zip(sealed_pts, sealed_pts[1:])
         )
         cursor, previous = run_start, -1

@@ -418,7 +418,7 @@ def test_assign_wall_starts_calibrates_startup_and_midstream_stalls_safely():
     run_start = 1796365562.0
     cutoff = run_start + 3000.0
 
-    # 1) 首帧等待 266s + 中途卡顿 40s：实时封口满足相邻间隔，应精确前推校准且单调无重叠
+    # 1) 首帧等待 266s + 中途卡顿 40s + 不足 10s 的真实短尾段：不得被短尾段误拒，整组精确校准且单调无重叠
     rows = [
         {'run_start': run_start, 'run_group': 'g1', 'segment_index': 0, 'size': 1000,
          'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 266.0 + 300.0) * 1e9)},
@@ -426,11 +426,14 @@ def test_assign_wall_starts_calibrates_startup_and_midstream_stalls_safely():
          'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 266.0 + 600.0) * 1e9)},
         {'run_start': run_start, 'run_group': 'g1', 'segment_index': 2, 'size': 1000,
          'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 266.0 + 40.0 + 900.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g1', 'segment_index': 3, 'size': 200,
+         'sealed': 'sealed_readable', 'duration_sec': 4.5, 'mtime_ns': int((run_start + 266.0 + 40.0 + 904.5) * 1e9)},
     ]
     assert assign_wall_starts(rows, 300, cutoff) is True
     assert rows[0]['wall_start'] == pytest.approx(run_start + 266.0, abs=0.1)
     assert rows[1]['wall_start'] == pytest.approx(run_start + 566.0, abs=0.1)
     assert rows[2]['wall_start'] == pytest.approx(run_start + 906.0, abs=0.1)
+    assert rows[3]['wall_start'] == pytest.approx(run_start + 1206.0, abs=0.1)
 
     # 2) 批量复制/恢复导致多段 mtime 集中在同一时刻：必须拒绝校准，保留原始文件名锚点
     copied = [
