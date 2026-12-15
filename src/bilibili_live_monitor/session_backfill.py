@@ -15,12 +15,10 @@ from .session_offline import assign_wall_starts, recording_files
 
 def prepare(config, cutoff):
     from .archive_media import archive_receipt, resolve_media
-    rows, skipped = [], []
+    scanned, rows, skipped = [], [], []
     root = Path(config['recording_root'])
     for (start, group), files in sorted(recording_files(config, cutoff).items()):
-        cursor, previous = start, -1
         for index, path in sorted(files):
-            cursor += max(0, index - previous - 1) * config['recording_segment_seconds']
             physical = resolve_media(path)
             before = physical.stat()
             source_mtime = (before.st_mtime if physical == path
@@ -33,24 +31,17 @@ def prepare(config, cutoff):
                 after = physical.stat()
                 if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                     row['sealed'] = 'changed_during_probe'
-            row.update(room_id=config['room_id'], run_start=start, run_group=group,
-                       segment_index=index, wall_start=cursor)
-            end = cursor + (row.get('duration_sec') or config['recording_segment_seconds'])
-            if row['sealed'] == 'sealed_readable' and end <= cutoff:
-                rows.append(row)
-            else:
-                skipped.append({'path': str(path), 'reason': row['sealed'], 'wall_start': cursor})
-            cursor, previous = end, index
-    calibrated = assign_wall_starts(rows, config['recording_segment_seconds'], cutoff)
-    if calibrated:
-        kept = []
-        for row in rows:
-            dur = float(row.get('duration_sec') or config['recording_segment_seconds'])
-            if row['wall_start'] + dur <= cutoff:
-                kept.append(row)
-            else:
-                skipped.append({'path': row['path'], 'reason': 'after_cutoff_calibrated', 'wall_start': row['wall_start']})
-        rows = kept
+            row.update(room_id=config['room_id'], run_start=start, run_group=group, segment_index=index)
+            scanned.append(row)
+    calibrated = assign_wall_starts(scanned, config['recording_segment_seconds'], cutoff)
+    for row in scanned:
+        dur = float(row.get('duration_sec') or config['recording_segment_seconds'])
+        end = row['wall_start'] + dur
+        if row['sealed'] == 'sealed_readable' and end <= cutoff:
+            rows.append(row)
+        else:
+            reason = 'after_cutoff' if row['sealed'] == 'sealed_readable' else row['sealed']
+            skipped.append({'path': row['path'], 'reason': reason, 'wall_start': row['wall_start']})
     return {'cutoff': cutoff, 'rows': rows, 'skipped': skipped,
             'mapping': ('mtime-calibrated live segments (with filename UTC fallback)' if calibrated
                         else 'filename UTC + preceding media durations (estimated)')}

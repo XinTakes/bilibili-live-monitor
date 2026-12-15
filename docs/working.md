@@ -1119,5 +1119,5 @@
 # 离线转写分段壁钟起点校准（2026-12-15）
 
 - 在 `session_offline.py` 新增 `assign_wall_starts()` 并复用于 `session_backfill.py`：当同一录制组的已封口片段满足多段实时封口节奏校验（`>= 2` 段、`mtime <= cutoff + 60s`、相邻封口间隔 `>= duration - 15s`）且某段 `mtime_ns/1e9 - duration_sec` 领先累计游标超过 `15s` 时，按 `mtime - duration` 自动前推校准 `wall_start`，修正建连首帧等待（数分钟级）与推流中途卡顿累积导致的整场/后半场 ASR 时间轴前移。
-- 批量复制、归档恢复或改写过 `mtime` 的文件因不满足相邻封口间隔或 `cutoff` 边界校验自动回退原文件名前缀锚点；正常无卡顿场次（偏移 `<= 15s`）与单片段场次保持原样不变。
+- 恢复重写的文件（`recovery_original_identity`）不参与校准；批量复制或超出 `cutoff + 60s` 的文件通过按时长比例兜底的封口间隔启发式校验自动回退原文件名前缀锚点（保留原始 `mtime_ns` 的归档副本仍可正常校准）；正常无卡顿场次（偏移 `<= 15s`）与单片段场次保持原样不变。
 - 在 `tests/test_offline_asr.py` 补充首帧延迟、中途卡顿、批量复制拒绝与正常/超界回退回归测试，并同步更新 `skills/bilibili-live-monitor/data-interpretation.md`。

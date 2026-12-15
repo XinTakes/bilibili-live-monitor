@@ -458,3 +458,34 @@ def test_assign_wall_starts_calibrates_startup_and_midstream_stalls_safely():
     ]
     assert assign_wall_starts(late_single, 300, cutoff) is False
     assert late_single[0]['wall_start'] == run_start
+
+    # 4) 短尾段（10s）批量复制反例：封口间隔仅 1s，绝不能绕过实时封口校验
+    short_tail_copied = [
+        {'run_start': run_start, 'run_group': 'g5', 'segment_index': 0, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 1500.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g5', 'segment_index': 1, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 10.0, 'mtime_ns': int((run_start + 1501.0) * 1e9)},
+    ]
+    assert assign_wall_starts(short_tail_copied, 300, cutoff) is False
+    assert [r['wall_start'] for r in short_tail_copied] == [run_start, run_start + 300.0]
+
+    # 5) 多段超界 mtime（> cutoff+60s）与恢复文件不作为校准证据
+    late_multi = [
+        {'run_start': run_start, 'run_group': 'g6', 'segment_index': 0, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((cutoff + 300.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g6', 'segment_index': 1, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((cutoff + 600.0) * 1e9)},
+    ]
+    assert assign_wall_starts(late_multi, 300, cutoff) is False
+    assert [r['wall_start'] for r in late_multi] == [run_start, run_start + 300.0]
+
+    recovered = [
+        {'run_start': run_start, 'run_group': 'g7', 'segment_index': 0, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'recovery_original_identity': {'sha256': 'a'},
+         'mtime_ns': int((run_start + 500.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g7', 'segment_index': 1, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'recovery_original_identity': {'sha256': 'b'},
+         'mtime_ns': int((run_start + 800.0) * 1e9)},
+    ]
+    assert assign_wall_starts(recovered, 300, cutoff) is False
+    assert [r['wall_start'] for r in recovered] == [run_start, run_start + 300.0]

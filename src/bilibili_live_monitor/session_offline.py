@@ -32,12 +32,13 @@ def exclude_empty(manifest, config):
         if any((Path(config['workspace']) / name / 'plan.json').exists()
                for name in ('finalize', 'talk_finalize')):
             raise ValueError('终审已冻结，不能变更媒体清单')
+        gap_start = min(manifest['cutoff'], row['wall_start'])
         excluded.append({**row, 'reason': 'verified_zero_byte_no_media',
-                         'gap_start_utc': iso(row['wall_start']),
-                         'gap_end_utc': iso(min(manifest['cutoff'],
+                         'gap_start_utc': iso(gap_start),
+                         'gap_end_utc': iso(max(gap_start, min(manifest['cutoff'],
                              row['wall_start'] + config['recording_segment_seconds'],
                              min((r['wall_start'] for r in rows if r['wall_start'] > row['wall_start']),
-                                 default=manifest['cutoff']))),
+                                 default=manifest['cutoff'])))),
                          'gap_mapping': 'estimated; no audio was recovered'})
         rows.remove(row)
 
@@ -74,9 +75,9 @@ def assign_wall_starts(rows, segment_seconds, cutoff):
                 mt = mt_ns / 1e9
                 if mt <= cutoff + 60.0 and mt - float(dur) >= run_start - 30.0:
                     sealed_pts.append((mt, float(dur)))
-        # 至少 2 个实时封口片段且相邻封口间隔 >= 自身时长 - 15s，排除批量复制/恢复重写 mtime 的文件。
+        # 至少 2 个实时封口片段且相邻封口间隔满足按时长比例兜底的正下限，防止短尾段让批量复制文件误过校验。
         live_paced = len(sealed_pts) >= 2 and all(
-            (b_mt - a_mt) >= b_dur - 15.0
+            b_dur >= 10.0 and (b_mt - a_mt) >= max(b_dur * 0.5, b_dur - 15.0)
             for (a_mt, _), (b_mt, b_dur) in zip(sealed_pts, sealed_pts[1:])
         )
         cursor, previous = run_start, -1
