@@ -17,6 +17,16 @@ def file_stat(path):
     return {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
 
 
+def manifest_identity(row):
+    return {key: row.get(key) for key in ('size', 'mtime_ns', 'sha256')}
+
+
+def receipt_identities(saved):
+    yield manifest_identity(saved['legacy_row'])
+    if 'input_sha256' in saved:
+        yield {**saved['source_stat'], 'sha256': saved['input_sha256']}
+
+
 def archive_receipt(source):
     source = Path(source).resolve()
     target = archive_path(source)
@@ -37,7 +47,7 @@ def resolve_media(source, *, expected_sha=None, video=False):
             return prepare_video(source, expected_sha=expected_sha)[0]
         return source
     saved = archive_receipt(source)
-    if expected_sha is not None and saved['legacy_row'].get('sha256') != expected_sha:
+    if expected_sha is not None and not any(row['sha256'] == expected_sha for row in receipt_identities(saved)):
         raise ValueError('归档记录与请求的旧来源不一致')
     return archive_path(source)
 
@@ -45,10 +55,7 @@ def resolve_media(source, *, expected_sha=None, video=False):
 def archived_input(row):
     """核对旧来源的大小/时间身份；不将旧SHA用于验证压缩副本。"""
     saved = archive_receipt(row['path'])
-    expected = {key: row[key] for key in ('size', 'mtime_ns')}
-    if saved['source_stat'] != expected:
-        raise ValueError('归档记录不属于这份旧来源：' + row['path'])
-    if saved['legacy_row'].get('sha256') != row.get('sha256'):
+    if manifest_identity(row) not in receipt_identities(saved):
         raise ValueError('归档记录与请求的旧来源不一致')
     return archive_path(row['path'])
 
@@ -58,7 +65,8 @@ def source_paths(root, suffixes, *, recursive=False):
     root = Path(root).resolve()
     files = root.rglob('*') if recursive else root.iterdir()
     paths = {p for p in files if p.is_file() and p.suffix.lower() in suffixes
-             and '.codec-media' not in p.relative_to(root).parts}
+             and not any(part == '.codec-media' or part.startswith('.archive-retire-')
+                         for part in p.relative_to(root).parts)}
     pattern = '**/archive/*.mkv.json' if recursive else 'archive/*.mkv.json'
     for receipt in root.glob(pattern):
         # 只按固定文件名枚举，留给本场筛选后的读取去验收。

@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import subprocess
 import zlib
 from fractions import Fraction
 
@@ -71,7 +72,7 @@ def audio_evidence(path, command):
                       'stream=codec_name,profile,sample_rate,channels,channel_layout,extradata_hash',
                       '-of', 'json', str(path)])
     if result.stderr:
-        raise ValueError('音频包读取报错，保留原片')
+        raise subprocess.CalledProcessError(0, 'ffprobe audio evidence', stderr=result.stderr)
     data = json.loads(result.stdout)
     entries = data['packets_and_frames']
     packets = [entry for entry in entries if entry['type'] == 'packet']

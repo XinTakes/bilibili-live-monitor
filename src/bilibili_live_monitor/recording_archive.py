@@ -1,5 +1,6 @@
 """已完成直播录像的分段HEVC归档；默认只读，不改变分析和发布状态。"""
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 
 from . import archive_policy
 from . import archive_validation as validation
-from .archive_media import archive_path, archive_receipt, file_stat, receipt_path
+from .archive_media import archive_path, archive_receipt, file_stat, manifest_identity, receipt_path
 from .live_share import atomic_json
 from .media_codec import POLICY, CodecParametersError, prepare_video
 
@@ -29,6 +30,8 @@ def retain_original(item, skip):
              'parameter_policy': POLICY, 'status': 'skipped', 'reason': skip.reason,
              'message': str(skip), 'warning': skip.warning,
              'checked_at': datetime.now(timezone.utc).isoformat()}
+    if 'source_inode' in item:
+        saved['source_inode'] = item['source_inode']
     if hasattr(skip, 'dependencies') or archive_policy.parameter_dependent(skip.reason):
         current = archive_policy.dependency_fingerprint(item['source'])
         if getattr(skip, 'dependencies', current) != current:
@@ -162,6 +165,17 @@ def no_writer(source):
         raise ValueError('原片仍有写入者')
 
 
+def source_snapshot(source):
+    stat = source.lstat()
+    return {'source_stat': {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns},
+            'source_inode': [stat.st_dev, stat.st_ino]}
+
+
+def source_digest(source):
+    with source.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
 def inventory(root, session_ids=()):
     """仅读已有清单及stat；不创建目录、锁、缓存，不探测媒体。"""
     root = Path(root).resolve(strict=True)
@@ -188,19 +202,21 @@ def inventory(root, session_ids=()):
             continue
         recording_root = Path(config['recording_root']).resolve()
         for row in json.loads(manifest.read_text()).get('rows', []):
-            source = Path(row['path']).resolve()
+            source = Path(os.path.abspath(row['path']))
+            canonical = source.resolve()
             if source in items:
                 items[source]['sessions'].append(directory.name)
                 continue
             item = {'source': str(source), 'output': str(archive_path(source)), 'sessions': [directory.name],
                     'source_stat': {key: row[key] for key in ('size', 'mtime_ns')}, 'duration': row.get('duration_sec'),
                     'action': 'encode', 'config': str(config_path), 'workflow': str(state_path), 'legacy_row': row}
-            refs = references[str(source)]
+            refs = references[str(canonical)]
             item['workflows'] = sorted({ref[0] for ref in refs})
-            if any(stage != 'completed' for _, stage, _ in refs):
+            if source != canonical:
+                item.update(action='skip', reason='symlink_source')
+            elif any(stage != 'completed' for _, stage, _ in refs):
                 item.update(action='skip', reason='referenced_by_unfinished_session')
-            elif any({key: ref_row[key] for key in ('size', 'mtime_ns')} != item['source_stat']
-                     or ref_row.get('sha256') != row.get('sha256') for _, _, ref_row in refs):
+            elif any(manifest_identity(ref_row) != manifest_identity(row) for _, _, ref_row in refs):
                 item.update(action='skip', reason='conflicting_source_identity')
             elif source.suffix.lower() != '.mkv':
                 item.update(action='skip', reason='audio_only_or_unsupported')
@@ -210,24 +226,32 @@ def inventory(root, session_ids=()):
             elif receipt_path(source).exists():
                 try:
                     saved = archive_receipt(source)
-                    if saved['source_stat'] != item['source_stat']:
+                    if manifest_identity(saved['legacy_row']) != manifest_identity(row):
                         raise ValueError('旧来源不匹配')
+                    if source.is_file():
+                        item.update(source_snapshot(source))
+                        if (saved['source_stat'] != item['source_stat']
+                                or saved.get('source_inode', item['source_inode']) != item['source_inode']):
+                            raise ValueError('已有归档，但当前原片与已验收版本不同')
                     item.update(action='archived', cleanup=saved.get('cleanup'))
                 except (ValueError, OSError, KeyError) as error:
                     item.update(action='skip', reason=str(error))
             elif not source.is_file():
                 item.update(action='skip', reason='missing_original')
-            elif file_stat(source) != item['source_stat']:
-                item.update(action='skip', reason='changed_original')
             elif archive_path(source).exists():
                 item.update(action='skip', reason='unverified_output_exists')
-            elif skip_path(source).is_file():
+            else:
                 try:
-                    saved = json.loads(skip_path(source).read_text())
-                except (OSError, ValueError, KeyError):
-                    saved = {}
-                if archive_policy.reusable_skip(saved, item):
-                    item.update(action='skip', reason=saved['reason'], warning=saved.get('warning', False))
+                    item.update(source_snapshot(source))
+                except FileNotFoundError:
+                    item.update(action='skip', reason='missing_original')
+                if item['action'] == 'encode' and skip_path(source).is_file():
+                    try:
+                        saved = json.loads(skip_path(source).read_text())
+                    except (OSError, ValueError, KeyError):
+                        saved = {}
+                    if archive_policy.reusable_skip(saved, item):
+                        item.update(action='skip', reason=saved['reason'], warning=saved.get('warning', False))
             items[source] = item
     if wanted - found:
         raise ValueError('找不到场次：' + ','.join(sorted(wanted - found)))
@@ -247,9 +271,11 @@ def check_source(item):
     for workflow in item.get('workflows', [item['workflow']]):
         if json.loads(Path(workflow).read_text()).get('stage') != 'completed':
             raise ValueError('场次不再是completed')
-    if file_stat(source) != item['source_stat'] or time.time() - source.stat().st_mtime < 10:
-        raise ValueError('原片改变或刚刚写入')
     no_writer(source)
+    current = source_snapshot(source)
+    if (any(current[key] != item[key] for key in current if key in item)
+            or time.time() - current['source_stat']['mtime_ns'] / 1e9 < 10):
+        raise ValueError('原片改变或刚刚写入')
 
 
 def dry_run(item, scratch_root):
@@ -282,7 +308,9 @@ def encode(item, lock_fd, *, scratch_dir=None):
 def _encode(item, lock_fd, *, scratch_dir=None):
     check_source(item)
     source, target = Path(item['source']), Path(item['output'])
-    prepare_options = {'expected_sha': item['legacy_row'].get('sha256'), 'allow_mixed': True, 'allow_empty_tracks': True}
+    input_sha = source_digest(source)
+    check_source(item)
+    prepare_options = {'allow_mixed': True, 'allow_empty_tracks': True}
     if scratch_dir is not None:
         target = scratch_dir / 'archive.mp4'
         prepare_options['scratch_dir'] = scratch_dir
@@ -327,6 +355,8 @@ def _encode(item, lock_fd, *, scratch_dir=None):
                      '-tag:v', 'hvc1', str(temporary)],
                 pass_fds=(lock_fd,) if isinstance(lock_fd, int) else tuple(lock_fd))
         output_info = verify_output(source_info, temporary)
+        if source_digest(source) != input_sha:
+            raise ValueError('转码期间原片内容改变，保留原片')
         check_source(item)
         if temporary.stat().st_size >= source.stat().st_size:
             raise ArchiveSkip('no_size_saving', '成品没有变小，保留原片')
@@ -336,6 +366,7 @@ def _encode(item, lock_fd, *, scratch_dir=None):
         # 硬链接创建不会覆盖其他文件；半途退出的无回执输出不会用于回退。
         os.link(temporary, target)
         saved = {'status': 'archived', 'source': str(source), 'source_stat': item['source_stat'],
+                 'input_sha256': input_sha,
                  'output': str(target), 'output_stat': file_stat(target), 'source_info': source_info,
                   'legacy_row': item['legacy_row'],
                    'media_input': str(media_source), 'codec_parameters': codec_parameters,
@@ -346,6 +377,8 @@ def _encode(item, lock_fd, *, scratch_dir=None):
                   'output_duration': float(output_info['format']['duration']), 'video_bitrate': 2_800_000,
                   'timestamp_policy': 'source_timestamps_monotonic_1us',
                  'verified_at': datetime.now(timezone.utc).isoformat()}
+        if 'source_inode' in item:
+            saved['source_inode'] = item['source_inode']
         atomic_json(receipt_path(source), saved)
         return {'source': str(source), 'status': 'archived', 'saved_bytes': source.stat().st_size - target.stat().st_size}
     finally:
@@ -368,7 +401,9 @@ def cleanup(item, *, permanent=False):
     check_source(item)
     source = Path(item['source'])
     saved = archive_receipt(source)
-    if saved['source_stat'] != file_stat(source):
+    if manifest_identity(saved['legacy_row']) != manifest_identity(item['legacy_row']):
+        raise ValueError('归档记录与会话清单不匹配，不能清理')
+    if any(value != saved[key] for key, value in source_snapshot(source).items() if key in saved):
         raise ValueError('原片已变化，不能清理')
     source_info = saved['source_info']
     if 'timestamp_max_adjustment_us' not in source_info:
@@ -377,10 +412,38 @@ def cleanup(item, *, permanent=False):
     check_source(item)
     if original_retained(source):
         raise ValueError('原片有显式保留标记，禁止删除或Trash')
-    if permanent:
-        source.unlink()
-    else:
-        command(['trash', str(source)])
+    # Move aside and verify the exact file before retiring it. If a concurrent
+    # replacement reaches the path first, put it back without overwriting anything.
+    staging = Path(tempfile.mkdtemp(prefix='.archive-retire-', dir=source.parent))
+    held = staging / source.name
+    try:
+        source.rename(held)
+        current = source_snapshot(held)
+        if (any(current[key] != item[key] for key in current if key in item)
+                or any(current[key] != saved[key] for key in current if key in saved)):
+            raise ValueError('原片在回收时改变，保留原片')
+        expected = saved.get('input_sha256') or saved['legacy_row'].get('sha256')
+        if not expected or source_digest(held) != expected:
+            raise ValueError('原片指纹与归档回执不符，保留原片')
+        if original_retained(source):
+            raise ValueError('原片有显式保留标记，禁止删除或Trash')
+        if permanent:
+            held.unlink()
+        else:
+            command(['trash', str(held)])
+            if held.exists():
+                raise ValueError('Trash返回成功但原片仍存在')
+    except Exception:
+        if held.exists():
+            try:
+                os.link(held, source)
+            except FileExistsError as error:
+                raise ValueError(f'原路径已有文件，待回收文件保留在 {held}') from error
+            held.unlink()
+        raise
+    finally:
+        if not held.exists():
+            staging.rmdir()
     saved['cleanup'] = {'mode': 'deleted' if permanent else 'trashed', 'at': datetime.now(timezone.utc).isoformat()}
     atomic_json(receipt_path(source), saved)
     return {'source': str(source), 'status': saved['cleanup']['mode'],

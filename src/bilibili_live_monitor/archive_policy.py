@@ -55,7 +55,9 @@ def dependency_fingerprint(source):
 
 def reusable_skip(saved, item):
     if not (saved.get('source') == item['source'] and saved.get('source_stat') == item['source_stat']
-            and saved.get('policy') == ARCHIVE_POLICY and saved.get('status') == 'skipped'):
+             and saved.get('policy') == ARCHIVE_POLICY and saved.get('status') == 'skipped'):
+        return False
+    if 'source_inode' in saved and saved['source_inode'] != item.get('source_inode'):
         return False
     if (saved.get('reason') == 'source_video_parameters'
             and saved.get('input_video_policy') != archive_validation.INPUT_VIDEO_POLICY):
@@ -82,6 +84,8 @@ def decode_error(error):
         return False
     stderr = getattr(error, 'stderr', b'') or b''
     text = (stderr.decode(errors='replace') if isinstance(stderr, bytes) else str(stderr)).lower()
+    if any(line.startswith('[aac @ ') and 'invalid band type' in line for line in text.splitlines()):
+        return True
     return any(marker in text for marker in (
         'corrupt decoded frame', 'error while decoding', 'invalid data found when processing input',
         'input buffer exhausted before end element found',
