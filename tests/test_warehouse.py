@@ -20,7 +20,7 @@ from bilibili_live_monitor.live_share_control import (
     load_config,
     verify_snapshot,
 )
-from bilibili_live_monitor.warehouse import sync_warehouse, warehouse_stats
+from bilibili_live_monitor.warehouse import EXTRACTOR_VERSION, sync_warehouse, warehouse_stats
 from bilibili_live_monitor.warehouse_backfill import backfill_local_pages
 from bilibili_live_monitor.warehouse_protocol import (
     WareGift,
@@ -1765,7 +1765,7 @@ def test_v1_to_v2_schema_migration_and_auto_reingest(tmp_path: Path):
     sync_warehouse(fresh_wh_path, sources=[('s', db_path)], session_roots=[sessions_dir])
     with sqlite3.connect(wh_path) as wh, sqlite3.connect(fresh_wh_path) as fresh_wh:
         ver = wh.execute("SELECT extractor_version FROM dim_sessions WHERE session_key = 'sess_mig_v1'").fetchone()[0]
-        assert ver == 2
+        assert ver == EXTRACTOR_VERSION
         dm_check = wh.execute(
             "SELECT resolved_uid, resolution_basis FROM v_resolved_events WHERE content_text = '升级前误认测试弹幕'"
         ).fetchone()
@@ -2033,3 +2033,432 @@ def cli_main_helper(argv: list[str]) -> int:
         return cli_main()
     finally:
         sys.argv = old_argv
+
+
+def test_outer_medal_dual_slots_guard_isolation_and_v2_migration(tmp_path: Path) -> None:
+    """验证 SEND_GIFT_V2 双灯牌分列、OuterMedal 字段 11/12 修正、外牌大航海不污染本房及 v2→v3 迁移自愈。"""
+    db_path = tmp_path / 'anon.sqlite3'
+    sessions_dir = tmp_path / 'sessions'
+    sessions_dir.mkdir()
+    wh_path = tmp_path / 'warehouse.sqlite3'
+    _create_source_db(db_path)
+
+    anchor_closed = 700001
+    anchor_open = 700002
+    ext_anchor_a = 800001
+    ext_anchor_b = 800002
+    start_ts = 1792000000.0
+    cutoff_ts = start_ts + 300.0
+
+    def _gift_with_medals(
+        *,
+        uid: int,
+        uname: str,
+        tid: str,
+        ts: int,
+        sender_medal: tuple[int, str, int, int] | None = None,
+        outer_medal: tuple[int, str, int, int, int] | None = None,
+        sender_guard: int = 0,
+    ) -> dict:
+        msg = WareGift()
+        msg.uid = uid
+        msg.uname = uname
+        msg.sender.uid = uid
+        msg.sender.base.name = uname
+        if sender_guard:
+            msg.sender.guard.level = sender_guard
+        if sender_medal is not None:
+            ruid, mname, mlvl, mguard = sender_medal
+            msg.sender.medal.ruid = ruid
+            msg.sender.medal.name = mname
+            msg.sender.medal.level = mlvl
+            msg.sender.medal.guard_level = mguard
+        if outer_medal is not None:
+            ruid, mname, mlvl, lighted, mguard = outer_medal
+            msg.medal_info.target_id = ruid
+            msg.medal_info.medal_name = mname
+            msg.medal_info.medal_level = mlvl
+            msg.medal_info.is_lighted = lighted
+            msg.medal_info.guard_level = mguard
+        item = msg.items.add()
+        item.gift_id = 31039
+        item.gift_name = '小花花'
+        item.num = 1
+        item.price = 100
+        item.total_coin = 100
+        item.coin_type = 'gold'
+        item.tid = tid
+        item.timestamp = ts
+        return {'cmd': 'SEND_GIFT_V2', 'data': {'pb': base64.b64encode(msg.SerializeToString()).decode()}}
+
+    with sqlite3.connect(db_path) as db:
+        # 闭外牌房 555001（anchor_closed）：公屏仅本房牌，但送礼外层 medal_info 携带全站实际佩戴牌
+        _insert_raw(db, '555001', start_ts + 5, _pb_interact_packet(
+            900001, '亮牌路人', int(start_ts + 5),
+            medal_ruid=anchor_closed, medal_room=555001, medal_name='闭房牌', medal_level=24,
+        ))
+        # 1) 非舰长亮牌（is_lighted=1, guard_level=0）：绝不能误标 guard_level=1（假总督）
+        _insert_raw(db, '555001', start_ts + 10, _gift_with_medals(
+            uid=900001, uname='亮牌路人', tid='t_lighted_nonguard', ts=int(start_ts + 10),
+            sender_medal=(anchor_closed, '闭房牌', 24, 0),
+            outer_medal=(anchor_closed, '闭房牌', 24, 1, 0),
+        ))
+        # 2) 外房舰长在本房无舰（sender=闭房牌7级非舰，outer=外房牌35级亮牌舰长）：本房 guard_level 必须为空，worn 完整保留
+        _insert_raw(db, '555001', start_ts + 20, _gift_with_medals(
+            uid=900002, uname='外房舰长', tid='t_ext_guard', ts=int(start_ts + 20),
+            sender_medal=(anchor_closed, '闭房牌', 7, 0),
+            outer_medal=(ext_anchor_a, '外房A', 35, 1, 3),
+        ))
+        # 3) 首礼未拿本房牌（sender.medal 为空，outer=外房B 50级）：不应污染闭房 allows_ext_medal
+        _insert_raw(db, '555001', start_ts + 30, _gift_with_medals(
+            uid=900003, uname='初来客', tid='t_first_gift', ts=int(start_ts + 30),
+            sender_medal=None,
+            outer_medal=(ext_anchor_b, '外房B', 50, 1, 2),
+        ))
+        # 4) 真·本房提督但全站戴外房暗牌（sender=闭房牌32级提督，outer=外房B 22级非舰）
+        _insert_raw(db, '555001', start_ts + 40, _gift_with_medals(
+            uid=900004, uname='本房提督', tid='t_true_admiral', ts=int(start_ts + 40),
+            sender_medal=(anchor_closed, '闭房牌', 32, 2),
+            outer_medal=(ext_anchor_b, '外房B', 22, 0, 0),
+        ))
+        # 验证 INTERACT_WORD_V2 FansMedal field 9 = guard_level（且本房有效）
+        iw = WareInteract()
+        iw.uid = 900004
+        iw.username = '本房提督'
+        iw.msg_type = 1
+        iw.timestamp = int(start_ts + 45)
+        iw.uinfo.uid = 900004
+        iw.uinfo.base.name = '本房提督'
+        iw.fans_medal.target_id = anchor_closed
+        iw.fans_medal.medal_level = 32
+        iw.fans_medal.medal_name = '闭房牌'
+        iw.fans_medal.is_lighted = 1
+        iw.fans_medal.guard_level = 2
+        iw.fans_medal.anchor_roomid = 555001
+        _insert_raw(db, '555001', start_ts + 45, {
+            'cmd': 'INTERACT_WORD_V2',
+            'data': {'pb': base64.b64encode(iw.SerializeToString()).decode()},
+        })
+
+        # 开外牌房 555002（anchor_open）：公屏进房出现外房牌 + 外房提督送礼（不可冒充本房提督）
+        _insert_raw(db, '555002', start_ts + 10, _pb_interact_packet(
+            900005, '跨房提督', int(start_ts + 10),
+            medal_ruid=ext_anchor_a, medal_room=888001, medal_name='外房A', medal_level=37,
+        ))
+        _insert_raw(db, '555002', start_ts + 20, _gift_with_medals(
+            uid=900005, uname='跨房提督', tid='t_open_ext_admiral', ts=int(start_ts + 20),
+            sender_medal=(ext_anchor_a, '外房A', 37, 2),
+            outer_medal=(ext_anchor_a, '外房A', 37, 1, 2),
+        ))
+
+    ws_closed = _create_completed_session(
+        sessions_dir, 'sess_closed_555001', db_path, '555001', start_ts, cutoff_ts,
+    )
+    cfg_closed = json.loads((ws_closed / 'config.json').read_text())
+    cfg_closed.update({'anchor_uid': anchor_closed, 'label': '闭外牌测试房'})
+    (ws_closed / 'config.json').write_text(json.dumps(cfg_closed, ensure_ascii=False))
+
+    ws_open = _create_completed_session(
+        sessions_dir, 'sess_open_555002', db_path, '555002', start_ts, cutoff_ts,
+    )
+    cfg_open = json.loads((ws_open / 'config.json').read_text())
+    cfg_open.update({'anchor_uid': anchor_open, 'label': '开外牌测试房'})
+    (ws_open / 'config.json').write_text(json.dumps(cfg_open, ensure_ascii=False))
+
+    # 先模拟一个旧版 v2 数仓（缺 worn_medal_* 列、extractor_version=2、闭外牌房被误标 allows_ext_medal=1）
+    with sqlite3.connect(wh_path) as old_wh:
+        old_wh.executescript(
+            """
+            CREATE TABLE dim_rooms (
+                room_id TEXT PRIMARY KEY, anchor_uid INTEGER, short_room_id TEXT,
+                room_label TEXT, track_category TEXT, allows_ext_medal INTEGER NOT NULL DEFAULT 0,
+                first_seen_ts REAL NOT NULL, last_seen_ts REAL NOT NULL
+            );
+            CREATE TABLE dim_sessions (
+                session_key TEXT PRIMARY KEY, room_id TEXT NOT NULL, anchor_uid INTEGER,
+                room_label TEXT, track_category TEXT, source_instance TEXT NOT NULL,
+                source_db_path TEXT NOT NULL, workspace_path TEXT, start_ts REAL NOT NULL,
+                cutoff_ts REAL NOT NULL, transcript_basis TEXT, extractor_version INTEGER NOT NULL,
+                ingested_at_utc TEXT NOT NULL
+            );
+            CREATE TABLE fact_events (
+                session_key TEXT NOT NULL, event_seq INTEGER NOT NULL, room_id TEXT NOT NULL,
+                event_ts REAL NOT NULL, time_source TEXT NOT NULL, kind TEXT NOT NULL,
+                is_mystery INTEGER NOT NULL DEFAULT 0, raw_uid INTEGER, raw_uname TEXT,
+                clue_first_char TEXT, clue_md5 TEXT, clue_face_sha1 TEXT, clue_crc32 TEXT,
+                resolved_crc32_uid INTEGER, crc32_status TEXT, inferred_uid INTEGER,
+                inference_method TEXT, wealth_level INTEGER, guard_level INTEGER,
+                medal_ruid INTEGER, medal_room_id TEXT, medal_name TEXT, medal_level INTEGER,
+                gift_id TEXT, gift_name TEXT, blind_orig_name TEXT, quantity INTEGER,
+                coin_type TEXT, paid_milli_yuan INTEGER DEFAULT 0, output_milli_yuan INTEGER DEFAULT 0,
+                content_text TEXT, source_ref TEXT, PRIMARY KEY (session_key, event_seq)
+            );
+            CREATE TABLE fact_session_presence (
+                session_key TEXT NOT NULL, actor_key TEXT NOT NULL, room_id TEXT NOT NULL,
+                resolved_uid INTEGER, first_event_ts REAL NOT NULL, last_event_ts REAL NOT NULL,
+                entry_count INTEGER NOT NULL DEFAULT 0, danmaku_count INTEGER NOT NULL DEFAULT 0,
+                like_count INTEGER NOT NULL DEFAULT 0, gift_event_count INTEGER NOT NULL DEFAULT 0,
+                paid_milli_yuan INTEGER NOT NULL DEFAULT 0, output_milli_yuan INTEGER NOT NULL DEFAULT 0,
+                max_wealth_level INTEGER NOT NULL DEFAULT 0, guard_level INTEGER,
+                medal_ruid INTEGER, medal_room_id TEXT, medal_name TEXT, medal_level INTEGER,
+                PRIMARY KEY (session_key, actor_key)
+            );
+            """
+        )
+        old_wh.execute(
+            "INSERT INTO dim_rooms VALUES ('555001', ?, NULL, '闭外牌测试房', NULL, 1, ?, ?)",
+            (anchor_closed, start_ts, cutoff_ts),
+        )
+        old_wh.execute(
+            "INSERT INTO dim_sessions VALUES ('sess_closed_555001', '555001', ?, '闭外牌测试房', NULL, 'anon', ?, '', ?, ?, 'none', 2, '2026-12-14T00:00:00+00:00')",
+            (anchor_closed, str(db_path), start_ts, cutoff_ts),
+        )
+
+    res = sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
+    assert res['sessions']['ingested'] == 2
+
+    with sqlite3.connect(wh_path) as wh:
+        # 1) allows_ext_medal 自愈：闭外牌房从旧脏值 1 重算回 0，开外牌房为 1
+        flags = dict(wh.execute(
+            "SELECT room_id, allows_ext_medal FROM dim_rooms WHERE room_id IN ('555001', '555002')"
+        ).fetchall())
+        assert flags == {'555001': 0, '555002': 1}
+
+        # 2) 验证 v_resolved_events 已包含新增列且逐条解析精确
+        gift_rows = {
+            r[0]: r[1:]
+            for r in wh.execute(
+                """
+                SELECT raw_uid, guard_level, medal_ruid, medal_room_id, medal_name, medal_level,
+                       worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
+                FROM v_resolved_events
+                WHERE kind = 'gift'
+                """
+            ).fetchall()
+        }
+        # 亮牌非舰长：不再假总督，medal_room_id 不再为 '1'
+        assert gift_rows[900001] == (None, anchor_closed, None, '闭房牌', 24, anchor_closed, '闭房牌', 24, None)
+        # 外房舰长在本房无舰：guard_level 为 None，worn 保留外房舰长
+        assert gift_rows[900002] == (None, anchor_closed, None, '闭房牌', 7, ext_anchor_a, '外房A', 35, 3)
+        # 初来客无本房牌：medal_* 全空，worn 保留外房B提督
+        assert gift_rows[900003] == (None, None, None, None, None, ext_anchor_b, '外房B', 50, 2)
+        # 真·本房提督戴外房暗牌：guard_level=2，medal=闭房牌32，worn=外房B 22 非舰
+        assert gift_rows[900004] == (2, anchor_closed, None, '闭房牌', 32, ext_anchor_b, '外房B', 22, None)
+        # 开外牌房里外房提督送礼：不可污染开外牌房本房 guard_level
+        assert gift_rows[900005] == (None, ext_anchor_a, None, '外房A', 37, ext_anchor_a, '外房A', 37, 2)
+
+        # 3) 验证 INTERACT_WORD_V2 FansMedal field 9 = guard_level
+        iw_guard = wh.execute(
+            "SELECT guard_level FROM v_resolved_events WHERE room_id = '555001' AND kind = 'entry' AND raw_uid = 900004"
+        ).fetchone()[0]
+        assert iw_guard == 2
+
+        # 4) 验证 fact_session_presence 聚合结果保留双灯牌与干净的本房大航海等级
+        pres = {
+            r[0]: r[1:]
+            for r in wh.execute(
+                """
+                SELECT resolved_uid, guard_level, medal_name, worn_medal_name, worn_medal_level, worn_medal_guard_level
+                FROM fact_session_presence
+                WHERE room_id = '555001'
+                """
+            ).fetchall()
+        }
+        assert pres[900001] == (None, '闭房牌', '闭房牌', 24, None)
+        assert pres[900002] == (None, '闭房牌', '外房A', 35, 3)
+        assert pres[900003] == (None, None, '外房B', 50, 2)
+        assert pres[900004] == (2, '闭房牌', '外房B', 22, None)
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _encode_pb_varint(field_num: int, val: int) -> bytes:
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(val)
+
+
+def _encode_pb_bytes(field_num: int, payload: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(payload)) + payload
+
+
+def test_raw_wire_bytes_combo_conflict_and_post_merge_allows_ext(tmp_path: Path) -> None:
+    """用独立手工 wire bytes 锁定协议字段号，并验证 COMBO_SEND 跨主播冲突、缺主播隔离与短长号合并后脏标自愈。"""
+    from bilibili_live_monitor.warehouse_protocol import extract_session_events
+
+    anchor_self = 710001
+    anchor_other = 810002
+    start_ts = 1793000000.0
+    cutoff_ts = start_ts + 300.0
+
+    # 1) 独立手工编码 SEND_GIFT_V2 wire bytes（不依赖生产 WareGift）：
+    # OuterMedal: field 1=target_id, field 5=level, field 6=name, field 11=is_lighted(1), field 12=guard_level(3)
+    outer_bytes = (
+        _encode_pb_varint(1, anchor_other)
+        + _encode_pb_varint(5, 35)
+        + _encode_pb_bytes(6, '手工外牌'.encode())
+        + _encode_pb_varint(11, 1)
+        + _encode_pb_varint(12, 3)
+    )
+    # 另一条仅点亮非舰长 OuterMedal（field 11=1, 无 field 12）
+    outer_lighted_only = (
+        _encode_pb_varint(1, anchor_self)
+        + _encode_pb_varint(5, 20)
+        + _encode_pb_bytes(6, '手工本牌'.encode())
+        + _encode_pb_varint(11, 1)
+    )
+    item1 = (
+        _encode_pb_varint(1, 31039)
+        + _encode_pb_bytes(2, '小花花'.encode())
+        + _encode_pb_varint(3, 1)
+        + _encode_pb_varint(5, 100)
+        + _encode_pb_varint(7, 100)
+        + _encode_pb_bytes(8, b'gold')
+        + _encode_pb_bytes(9, b'wire_tid_1')
+        + _encode_pb_varint(10, int(start_ts + 10))
+    )
+    item2 = (
+        _encode_pb_varint(1, 31039)
+        + _encode_pb_bytes(2, '小花花'.encode())
+        + _encode_pb_varint(3, 1)
+        + _encode_pb_varint(5, 100)
+        + _encode_pb_varint(7, 100)
+        + _encode_pb_bytes(8, b'gold')
+        + _encode_pb_bytes(9, b'wire_tid_2')
+        + _encode_pb_varint(10, int(start_ts + 15))
+    )
+    sender_self_nonguard = (
+        _encode_pb_varint(1, 910001)
+        + _encode_pb_bytes(2, _encode_pb_bytes(1, '手工观众1'.encode()))
+        + _encode_pb_bytes(3, _encode_pb_bytes(1, '手工本牌'.encode()) + _encode_pb_varint(2, 20) + _encode_pb_varint(10, anchor_self))
+    )
+    gift_wire_1 = (
+        _encode_pb_varint(1, 910001)
+        + _encode_pb_bytes(2, '手工观众1'.encode())
+        + _encode_pb_bytes(8, outer_bytes)
+        + _encode_pb_bytes(10, item1)
+        + _encode_pb_bytes(15, sender_self_nonguard)
+    )
+    gift_wire_2 = (
+        _encode_pb_varint(1, 910002)
+        + _encode_pb_bytes(2, '手工观众2'.encode())
+        + _encode_pb_bytes(8, outer_lighted_only)
+        + _encode_pb_bytes(10, item2)
+        + _encode_pb_bytes(15, _encode_pb_varint(1, 910002) + _encode_pb_bytes(2, _encode_pb_bytes(1, '手工观众2'.encode())))
+    )
+    # 独立手工编码 INTERACT_WORD_V2 wire bytes：FansMedal field 8=is_lighted(1), field 9=guard_level(2), field 12=anchor_roomid
+    fans_medal_bytes = (
+        _encode_pb_varint(1, anchor_self)
+        + _encode_pb_varint(2, 28)
+        + _encode_pb_bytes(3, '手工本牌'.encode())
+        + _encode_pb_varint(8, 1)
+        + _encode_pb_varint(9, 2)
+        + _encode_pb_varint(12, 555010)
+    )
+    interact_wire = (
+        _encode_pb_varint(1, 910003)
+        + _encode_pb_bytes(2, '手工进房'.encode())
+        + _encode_pb_varint(5, 1)
+        + _encode_pb_varint(7, int(start_ts + 20))
+        + _encode_pb_bytes(9, fans_medal_bytes)
+        + _encode_pb_bytes(22, _encode_pb_varint(1, 910003) + _encode_pb_bytes(2, _encode_pb_bytes(1, '手工进房'.encode())))
+    )
+
+    # 2) JSON SEND_GIFT + COMBO_SEND 跨主播冲突：SEND_GIFT 本房无舰 + COMBO_SEND 外房提督，绝不能串接出本房提督
+    combo_id = 'batch:gift:combo_id:deadbeef000000000000000000000001:710001:31039:1793000025'
+    combo_pkt = {
+        'cmd': 'COMBO_SEND',
+        'data': {
+            'batch_combo_id': combo_id,
+            'uid': 910004,
+            'uname': '连击观众',
+            'sender_uinfo': {
+                'uid': 910004,
+                'base': {'name': '连击观众'},
+                'medal': {'ruid': anchor_other, 'name': '外房牌', 'level': 30, 'guard_level': 2},
+            },
+            'medal_info': {'target_id': anchor_other, 'medal_name': '外房牌', 'medal_level': 30, 'guard_level': 2},
+        },
+    }
+    json_gift_pkt = {
+        'cmd': 'SEND_GIFT',
+        'data': {
+            'uid': 910004,
+            'uname': '连击观众',
+            'batch_combo_id': combo_id,
+            'giftId': 31039,
+            'giftName': '小花花',
+            'num': 1,
+            'price': 100,
+            'total_coin': 100,
+            'coin_type': 'gold',
+            'tid': 'json_tid_1',
+            'timestamp': int(start_ts + 25),
+            'sender_uinfo': {
+                'uid': 910004,
+                'base': {'name': '连击观众'},
+                'medal': {'ruid': anchor_self, 'name': '手工本牌', 'level': 5, 'guard_level': 0},
+            },
+            'medal_info': {'target_id': anchor_other, 'medal_name': '外房牌', 'medal_level': 30, 'guard_level': 2},
+        },
+    }
+
+    raw_rows = [
+        (1, iso(start_ts + 10), 'SEND_GIFT_V2', {'cmd': 'SEND_GIFT_V2', 'data': {'pb': base64.b64encode(gift_wire_1).decode()}}),
+        (2, iso(start_ts + 15), 'SEND_GIFT_V2', {'cmd': 'SEND_GIFT_V2', 'data': {'pb': base64.b64encode(gift_wire_2).decode()}}),
+        (3, iso(start_ts + 20), 'INTERACT_WORD_V2', {'cmd': 'INTERACT_WORD_V2', 'data': {'pb': base64.b64encode(interact_wire).decode()}}),
+        (4, iso(start_ts + 25), 'COMBO_SEND', combo_pkt),
+        (5, iso(start_ts + 25), 'SEND_GIFT', json_gift_pkt),
+    ]
+    evs = extract_session_events('555010', start_ts, cutoff_ts, raw_rows, anchor_uid=anchor_self)
+    by_uid = {e['raw_uid']: e for e in evs}
+    assert by_uid[910001]['guard_level'] is None
+    assert by_uid[910001]['medal_room_id'] is None
+    assert (by_uid[910001]['worn_medal_ruid'], by_uid[910001]['worn_medal_name'], by_uid[910001]['worn_medal_guard_level']) == (anchor_other, '手工外牌', 3)
+    assert by_uid[910002]['guard_level'] is None
+    assert by_uid[910002]['worn_medal_guard_level'] is None
+    assert by_uid[910003]['guard_level'] == 2
+    assert by_uid[910004]['guard_level'] is None
+    assert by_uid[910004]['medal_name'] == '手工本牌'
+    assert (by_uid[910004]['worn_medal_name'], by_uid[910004]['worn_medal_guard_level']) == ('外房牌', 2)
+
+    # 未知 anchor_uid 时，不从勋章自带 guard_level 推断本房大航海
+    evs_unknown = extract_session_events('555010', start_ts, cutoff_ts, [raw_rows[2]], anchor_uid=None)
+    assert evs_unknown[0]['guard_level'] is None
+
+    # 3) 短长房号合并后重算 allows_ext_medal：旧短号房残留脏值 allows_ext_medal=1，合并重入后应清零
+    db_path = tmp_path / 'merge_ext.sqlite3'
+    sessions_dir = tmp_path / 'merge_sessions'
+    sessions_dir.mkdir()
+    wh_path = tmp_path / 'merge_wh.sqlite3'
+    _create_source_db(db_path)
+    with sqlite3.connect(db_path) as db:
+        _insert_raw(db, '556010', start_ts + 10, _pb_interact_packet(
+            910010, '本房观众', int(start_ts + 10),
+            medal_ruid=anchor_self, medal_room=556010, medal_name='本房牌', medal_level=15,
+        ))
+    ws = _create_completed_session(sessions_dir, 'sess_merge_ext', db_path, '556010', start_ts, cutoff_ts)
+    cfg = json.loads((ws / 'config.json').read_text())
+    cfg.update({'anchor_uid': anchor_self, 'label': '短长号闭外牌房'})
+    (ws / 'config.json').write_text(json.dumps(cfg, ensure_ascii=False))
+
+    # 首次建仓后人工注入短号别名脏行（allows_ext_medal=1）并触发重入，验证合并后不被 MAX(0,1) 复燃
+    sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
+    with sqlite3.connect(wh_path) as wh:
+        wh.execute(
+            "INSERT INTO dim_rooms(room_id, anchor_uid, short_room_id, room_label, track_category, allows_ext_medal, first_seen_ts, last_seen_ts) "
+            "VALUES ('610', ?, NULL, '短号脏行', NULL, 1, ?, ?)",
+            (anchor_self, start_ts - 100, cutoff_ts),
+        )
+    sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir], reingest=['sess_merge_ext'])
+    with sqlite3.connect(wh_path) as wh:
+        assert wh.execute("SELECT allows_ext_medal FROM dim_rooms WHERE room_id = '556010'").fetchone()[0] == 0
+        assert wh.execute("SELECT COUNT(*) FROM dim_rooms WHERE room_id = '610'").fetchone()[0] == 0

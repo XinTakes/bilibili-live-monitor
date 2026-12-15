@@ -10,17 +10,15 @@ from types import SimpleNamespace
 from . import offline_asr
 from .live_share import atomic_json, epoch, iso
 from .live_share_control import load_config
-from .session_offline import recording_files
+from .session_offline import assign_wall_starts, recording_files
 
 
 def prepare(config, cutoff):
     from .archive_media import archive_receipt, resolve_media
-    rows, skipped = [], []
+    scanned, rows, skipped = [], [], []
     root = Path(config['recording_root'])
     for (start, group), files in sorted(recording_files(config, cutoff).items()):
-        cursor, previous = start, -1
         for index, path in sorted(files):
-            cursor += max(0, index - previous - 1) * config['recording_segment_seconds']
             physical = resolve_media(path)
             before = physical.stat()
             source_mtime = (before.st_mtime if physical == path
@@ -33,16 +31,20 @@ def prepare(config, cutoff):
                 after = physical.stat()
                 if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                     row['sealed'] = 'changed_during_probe'
-            row.update(room_id=config['room_id'], run_start=start, run_group=group,
-                       segment_index=index, wall_start=cursor)
-            end = cursor + (row.get('duration_sec') or config['recording_segment_seconds'])
-            if row['sealed'] == 'sealed_readable' and end <= cutoff:
-                rows.append(row)
-            else:
-                skipped.append({'path': str(path), 'reason': row['sealed'], 'wall_start': cursor})
-            cursor, previous = end, index
+            row.update(room_id=config['room_id'], run_start=start, run_group=group, segment_index=index)
+            scanned.append(row)
+    calibrated = assign_wall_starts(scanned, config['recording_segment_seconds'], cutoff)
+    for row in scanned:
+        dur = float(row.get('duration_sec') or config['recording_segment_seconds'])
+        end = row['wall_start'] + dur
+        if row['sealed'] == 'sealed_readable' and end <= cutoff:
+            rows.append(row)
+        else:
+            reason = 'after_cutoff' if row['sealed'] == 'sealed_readable' else row['sealed']
+            skipped.append({'path': row['path'], 'reason': reason, 'wall_start': row['wall_start']})
     return {'cutoff': cutoff, 'rows': rows, 'skipped': skipped,
-            'mapping': 'filename UTC + preceding media durations (estimated)'}
+            'mapping': ('mtime-calibrated live segments (with filename UTC fallback)' if calibrated
+                        else 'filename UTC + preceding media durations (estimated)')}
 
 
 def export(config, out, manifest):

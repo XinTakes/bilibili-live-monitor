@@ -32,12 +32,13 @@ def exclude_empty(manifest, config):
         if any((Path(config['workspace']) / name / 'plan.json').exists()
                for name in ('finalize', 'talk_finalize')):
             raise ValueError('终审已冻结，不能变更媒体清单')
+        gap_start = min(manifest['cutoff'], row['wall_start'])
         excluded.append({**row, 'reason': 'verified_zero_byte_no_media',
-                         'gap_start_utc': iso(row['wall_start']),
-                         'gap_end_utc': iso(min(manifest['cutoff'],
+                         'gap_start_utc': iso(gap_start),
+                         'gap_end_utc': iso(max(gap_start, min(manifest['cutoff'],
                              row['wall_start'] + config['recording_segment_seconds'],
                              min((r['wall_start'] for r in rows if r['wall_start'] > row['wall_start']),
-                                 default=manifest['cutoff']))),
+                                 default=manifest['cutoff'])))),
                          'gap_mapping': 'estimated; no audio was recovered'})
         rows.remove(row)
 
@@ -54,6 +55,49 @@ def recording_files(config, cutoff):
         if lower - 1 <= start <= cutoff:
             groups.setdefault((start, match[2]), []).append((int(match[3]), path))
     return groups
+
+
+def assign_wall_starts(rows, segment_seconds, cutoff):
+    """按文件名前缀与累计时长分配 wall_start；多段实时封口存在首帧/中途卡顿偏移时用 mtime_ns - duration_sec 校准。"""
+    by_group = {}
+    for row in rows:
+        by_group.setdefault((row['run_start'], row['run_group']), []).append(row)
+    calibrated = False
+    for (run_start, _group), grows in by_group.items():
+        grows.sort(key=lambda r: r['segment_index'])
+        sealed_pts = []
+        for row in grows:
+            dur = row.get('duration_sec')
+            mt_ns = row.get('mtime_ns')
+            if (row.get('size', 0) > 0 and row.get('sealed') == 'sealed_readable'
+                    and not row.get('recovery_original_identity')
+                    and dur is not None and dur >= 10.0 and mt_ns):
+                mt = mt_ns / 1e9
+                if mt <= cutoff + 60.0 and mt - float(dur) >= run_start - 30.0:
+                    sealed_pts.append((mt, float(dur)))
+        # 至少 2 个 >=10s 的实时封口片段且相邻封口间隔满足按时长比例兜底的正下限，既防短尾段误拒整组，也防批量复制误过校验。
+        live_paced = len(sealed_pts) >= 2 and all(
+            (b_mt - a_mt) >= max(b_dur * 0.5, b_dur - 15.0)
+            for (a_mt, _), (b_mt, b_dur) in zip(sealed_pts, sealed_pts[1:])
+        )
+        cursor, previous = run_start, -1
+        for row in grows:
+            idx = row['segment_index']
+            cursor += max(0, idx - previous - 1) * segment_seconds
+            dur = float(row.get('duration_sec') or segment_seconds)
+            if (live_paced and row.get('size', 0) > 0 and row.get('sealed') == 'sealed_readable'
+                    and not row.get('recovery_original_identity')
+                    and row.get('duration_sec') and row.get('mtime_ns')):
+                mt = row['mtime_ns'] / 1e9
+                if mt <= cutoff + 60.0:
+                    est_start = mt - dur
+                    if est_start > cursor + 15.0:
+                        cursor = est_start
+                        calibrated = True
+            row['wall_start'] = cursor
+            cursor += dur
+            previous = idx
+    return calibrated
 
 
 def run_offline(config, state):
@@ -91,13 +135,8 @@ def run_offline(config, state):
         if row.get('sealed') != 'sealed_readable':
             from .media_recovery import recover
             row.update(recover(row, workspace))
-    cursors = {}
-    for row in rows:
-        key = (row['run_start'], row['run_group'])
-        cursor, previous = cursors.get(key, (row['run_start'], -1))
-        cursor += max(0, row['segment_index'] - previous - 1) * config['recording_segment_seconds']
-        row['wall_start'] = cursor
-        cursors[key] = (cursor + (row.get('duration_sec') or config['recording_segment_seconds']), row['segment_index'])
+    if assign_wall_starts(rows, config['recording_segment_seconds'], cutoff):
+        manifest['mapping'] = 'mtime-calibrated live segments (with filename UTC fallback)'
     exclude_empty(manifest, config)
     atomic_json(manifest_path, manifest)
     if not rows:
