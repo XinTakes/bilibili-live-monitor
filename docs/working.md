@@ -1107,3 +1107,11 @@
 
 - 单场读取不再把数仓身份恢复限制在纯本地场次。礼物汇总与点歌归属在两种模式下使用同一份恢复后的证据；纯转写验证仍跳过该步骤。
 - 同歌跨空白亚秒级缺口时，HTML 活动表共用时间与歌名，统计仍按实际覆盖的各行展示。数仓回填兼容新旧表格，不将缺口事件计入歌曲。
+
+# 数仓双灯牌分列、OuterMedal 协议修正与口径防坑更新（2026-12-15）
+
+- 修正 `warehouse_protocol.py` 两处 Protobuf 字段定义：`WareGift.OuterMedal` 的 `field 11` 改为 `is_lighted`、`field 12` 改为 `guard_level`（此前把点亮标记误作总督、把佩戴牌大航海等级误作 `anchor_roomid`）；`WareInteract.FansMedal` 的 `guard_level` 改为 `field 9` 并补 `field 8 = is_lighted`。
+- 拆分礼物事件的本房展示勋章（`medal_*`，来自 `sender.medal`）与全站实际佩戴勋章（`worn_medal_ruid / worn_medal_name / worn_medal_level / worn_medal_guard_level`，来自 `medal_info`），在 `fact_events`、`v_resolved_events` 与 `fact_session_presence` 分别落列并支持老库平滑 `ALTER TABLE` 迁移（`EXTRACTOR_VERSION` 升至 `3`）。
+- 隔离跨房大航海等级：仅当勋章归属主播与当前房主播一致时才将勋章自带 `guard_level` 视作本房大航海，避免外房舰长/提督污染本房 `guard_level`。
+- 修正 `dim_rooms.allows_ext_medal` 判定与重入自愈：仅统计非礼物展示事件（`danmaku` / `entry` / `like`），场次入库或重入后按本房全量非礼物事件重算，自动清除 v2 历史库因礼物外牌泄露造成的虚高 `1`。
+- 同步更新 `skills/bilibili-live-monitor/data-interpretation.md` 与 `streamer-diagnosis.md`：补充闭外牌房双灯牌口径、反换牌误判规则、旧版 v2 兼容避坑、离线分段 ASR 场次级时间轴漂移核验及只读 SQL 范式。

@@ -33,7 +33,7 @@ from .warehouse_protocol import (
     uid_md5,
 )
 
-EXTRACTOR_VERSION = 2
+EXTRACTOR_VERSION = 3
 
 WAREHOUSE_DDL = """
 PRAGMA journal_mode = WAL;
@@ -144,6 +144,10 @@ CREATE TABLE IF NOT EXISTS fact_events (
     medal_room_id      TEXT,
     medal_name         TEXT,
     medal_level        INTEGER,
+    worn_medal_ruid        INTEGER,
+    worn_medal_name        TEXT,
+    worn_medal_level       INTEGER,
+    worn_medal_guard_level INTEGER,
     gift_id            TEXT,
     gift_name          TEXT,
     blind_orig_name    TEXT,
@@ -260,6 +264,10 @@ CREATE TABLE IF NOT EXISTS fact_session_presence (
     medal_room_id      TEXT,
     medal_name         TEXT,
     medal_level        INTEGER,
+    worn_medal_ruid        INTEGER,
+    worn_medal_name        TEXT,
+    worn_medal_level       INTEGER,
+    worn_medal_guard_level INTEGER,
     PRIMARY KEY (session_key, actor_key)
 );
 CREATE INDEX IF NOT EXISTS idx_presence_uid ON fact_session_presence(resolved_uid) WHERE resolved_uid IS NOT NULL;
@@ -373,6 +381,31 @@ def open_warehouse(path: Path) -> sqlite3.Connection:
     cur_cols = {row[1] for row in conn.execute('PRAGMA table_info(meta_source_cursors)')}
     if 'extractor_version' not in cur_cols:
         conn.execute('ALTER TABLE meta_source_cursors ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1')
+    ev_cols = {row[1] for row in conn.execute('PRAGMA table_info(fact_events)')}
+    ev_migrated = False
+    for col_name, col_type in (
+        ('worn_medal_ruid', 'INTEGER'),
+        ('worn_medal_name', 'TEXT'),
+        ('worn_medal_level', 'INTEGER'),
+        ('worn_medal_guard_level', 'INTEGER'),
+    ):
+        if col_name not in ev_cols:
+            conn.execute(f'ALTER TABLE fact_events ADD COLUMN {col_name} {col_type}')
+            ev_migrated = True
+    pres_cols = {row[1] for row in conn.execute('PRAGMA table_info(fact_session_presence)')}
+    for col_name, col_type in (
+        ('worn_medal_ruid', 'INTEGER'),
+        ('worn_medal_name', 'TEXT'),
+        ('worn_medal_level', 'INTEGER'),
+        ('worn_medal_guard_level', 'INTEGER'),
+    ):
+        if col_name not in pres_cols:
+            conn.execute(f'ALTER TABLE fact_session_presence ADD COLUMN {col_name} {col_type}')
+    if ev_migrated:
+        # 迁移老库新增列后重建视图，确保 SELECT e.* 立即包含新增的全站佩戴勋章列。
+        view_sql_start = WAREHOUSE_DDL.index('DROP VIEW IF EXISTS v_resolved_events;')
+        view_sql_end = WAREHOUSE_DDL.index('\n\nCREATE TABLE IF NOT EXISTS fact_room_metrics')
+        conn.executescript(WAREHOUSE_DDL[view_sql_start:view_sql_end])
     conn.execute('PRAGMA foreign_keys = ON')
     return conn
 
@@ -1206,7 +1239,6 @@ def _ingest_completed_session(
                     if extracted is not None:
                         batch.add(extracted[0], extracted[1], None, 0, epoch(at_utc))
 
-    norm_events = extract_session_events(room_id, start_ts, cutoff_ts, raw_rows, tl_rows)
     metric_rows = extract_room_metrics(room_id, start_ts, cutoff_ts, raw_rows)
 
     reg_meta = registry.lookup(
@@ -1259,6 +1291,9 @@ def _ingest_completed_session(
         else _pick_short_room_id(canonical_room_id, all_candidate_rids)
     )
 
+    norm_events = extract_session_events(
+        room_id, start_ts, cutoff_ts, raw_rows, tl_rows, anchor_uid=known_anchor,
+    )
     cohost_rows = extract_cohost_intervals(
         room_id,
         start_ts,
@@ -1267,16 +1302,18 @@ def _ingest_completed_session(
         platform_room_id=platform_room_id,
         anchor_uid=known_anchor,
     )
-    observed_medal_ruids = {ev['medal_ruid'] for ev in norm_events if ev.get('medal_ruid')}
+    # 仅依据公屏非礼物互动判定房间是否允许展示外房粉丝牌，避免受 SEND_GIFT_V2 外层 medal_info 污染。
+    ext_probe_events = [ev for ev in norm_events if ev.get('kind') in ('danmaku', 'entry', 'like')]
+    observed_medal_ruids = {ev['medal_ruid'] for ev in ext_probe_events if ev.get('medal_ruid')}
     self_room_aliases = {x for x in (room_id, platform_room_id, canonical_room_id, short_room_id, '0') if x}
     allows_ext = 0
     if known_anchor and any(ruid != known_anchor for ruid in observed_medal_ruids):
         allows_ext = 1
-    elif len(observed_medal_ruids) >= 2:
+    elif not known_anchor and len(observed_medal_ruids) >= 2:
         allows_ext = 1
     elif any(
         ev.get('medal_room_id') and ev['medal_room_id'] not in self_room_aliases
-        for ev in norm_events
+        for ev in ext_probe_events
     ):
         allows_ext = 1
 
@@ -1377,11 +1414,13 @@ def _ingest_completed_session(
                     is_mystery, raw_uid, raw_uname, clue_first_char, clue_md5, clue_face_sha1, clue_crc32,
                     inferred_uid, inference_method, wealth_level, guard_level,
                     medal_ruid, medal_room_id, medal_name, medal_level,
+                    worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level,
                     gift_id, gift_name, blind_orig_name, quantity, coin_type,
                     paid_milli_yuan, output_milli_yuan, content_text, source_ref
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -1395,12 +1434,54 @@ def _ingest_completed_session(
                         ev['clue_md5'], ev['clue_face_sha1'], ev['clue_crc32'],
                         ev['inferred_uid'], ev['inference_method'], ev['wealth_level'], ev['guard_level'],
                         ev['medal_ruid'], ev['medal_room_id'], ev['medal_name'], ev['medal_level'],
+                        ev.get('worn_medal_ruid'), ev.get('worn_medal_name'),
+                        ev.get('worn_medal_level'), ev.get('worn_medal_guard_level'),
                         ev['gift_id'], ev['gift_name'], ev['blind_orig_name'], ev['quantity'], ev['coin_type'],
                         ev['paid_milli_yuan'], ev['output_milli_yuan'], ev['content_text'], ev['source_ref'],
                     )
                     for idx, ev in enumerate(norm_events)
                 ],
             )
+        # 场次入库/重入后按本房全量非礼物互动事件重算 allows_ext_medal，自动清除旧版 v2 遗留的虚高 1。
+        if known_anchor:
+            room_has_ext = wh.execute(
+                """
+                SELECT 1 FROM fact_events
+                WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                  AND medal_ruid IS NOT NULL AND medal_ruid != ?
+                LIMIT 1
+                """,
+                (canonical_room_id, known_anchor),
+            ).fetchone() is not None
+        else:
+            room_has_ext = (
+                wh.execute(
+                    """
+                    SELECT COUNT(DISTINCT medal_ruid) FROM fact_events
+                    WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                      AND medal_ruid IS NOT NULL
+                    """,
+                    (canonical_room_id,),
+                ).fetchone()[0]
+                >= 2
+            )
+        if not room_has_ext:
+            alias_list = sorted(self_room_aliases)
+            alias_ph = ','.join('?' for _ in alias_list)
+            room_has_ext = wh.execute(
+                f"""
+                SELECT 1 FROM fact_events
+                WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                  AND medal_room_id IS NOT NULL AND medal_room_id != ''
+                  AND medal_room_id NOT IN ({alias_ph})
+                LIMIT 1
+                """,
+                (canonical_room_id, *alias_list),
+            ).fetchone() is not None
+        wh.execute(
+            'UPDATE dim_rooms SET allows_ext_medal = ? WHERE room_id = ?',
+            (1 if room_has_ext else 0, canonical_room_id),
+        )
         if metric_rows:
             wh.executemany(
                 """
@@ -1543,7 +1624,8 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
                 session_key, actor_key, room_id, resolved_uid, first_event_ts, last_event_ts,
                 entry_count, danmaku_count, like_count, gift_event_count,
                 paid_milli_yuan, output_milli_yuan, max_wealth_level, guard_level,
-                medal_ruid, medal_room_id, medal_name, medal_level
+                medal_ruid, medal_room_id, medal_name, medal_level,
+                worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
             )
             WITH resolved AS (
                 SELECT * FROM v_resolved_events
@@ -1558,6 +1640,21 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
                            ) AS rn
                     FROM resolved
                     WHERE medal_level IS NOT NULL OR medal_name IS NOT NULL OR medal_ruid IS NOT NULL
+                )
+                WHERE rn = 1
+            ),
+            latest_worn_medal AS (
+                SELECT session_key, actor_key,
+                       worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
+                FROM (
+                    SELECT session_key, actor_key,
+                           worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY session_key, actor_key
+                               ORDER BY event_ts DESC, event_seq DESC
+                           ) AS rn
+                    FROM resolved
+                    WHERE worn_medal_level IS NOT NULL OR worn_medal_name IS NOT NULL OR worn_medal_ruid IS NOT NULL
                 )
                 WHERE rn = 1
             )
@@ -1579,10 +1676,16 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
                 m.medal_ruid,
                 m.medal_room_id,
                 m.medal_name,
-                m.medal_level
+                m.medal_level,
+                wm.worn_medal_ruid,
+                wm.worn_medal_name,
+                wm.worn_medal_level,
+                wm.worn_medal_guard_level
             FROM resolved r
             LEFT JOIN latest_medal m
                 ON r.session_key = m.session_key AND r.actor_key = m.actor_key
+            LEFT JOIN latest_worn_medal wm
+                ON r.session_key = wm.session_key AND r.actor_key = wm.actor_key
             GROUP BY r.session_key, r.actor_key
             """
         )
