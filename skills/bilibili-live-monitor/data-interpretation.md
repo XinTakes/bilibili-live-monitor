@@ -26,16 +26,16 @@
   - 时间与分类：`session_key`、`event_seq`、`room_id`、`event_ts`（UTC 秒）、`time_source`（`'event'` 协议自带时间戳 / `'received'` 本机接收时钟）、`kind`（`'gift'` / `'guard'` / `'sc'` / `'danmaku'` / `'entry'` / `'like'`）。
   - 身份消解结果：`resolved_uid`（解出的正整数 UID；神秘人或未解出时为 `NULL`）、`actor_key`（统一聚合标识：`uid:<uid>`、`md5:<32hex>`、`crc32:<room_id>:<8hex>:<首字>`、`mystery:...` 或 `anon:...`）、`resolution_basis`（消解依据：`'native_uid'`、`'global_md5'`、`'crc32_first_char'`、`'unique_face'`、`'rank_delta'`、`'ambiguous_crc32'`、`'unresolved_md5_pseudonym'`、`'mystery'`、`'unresolved'`）。
   - 原始协议线索：`is_mystery`（`1` 为开启神秘人隐藏）、`raw_uid`、`raw_uname`、`clue_first_char`、`clue_md5`（32 位小写无盐 MD5）、`clue_face_sha1`（40 位自定义头像 SHA1；弹幕在 `raw_uid` 与 `resolved_crc32_uid` 未命中时，若存在匹配的 `clue_crc32` 双哈希或无 `clue_crc32` 时首字无冲突，则通过 `v_unique_face_uid` 自动认领，仍未解出时保留该列供同场或跨场盲盒与弹幕关联）、`clue_crc32`（8 位小写 CRC32）。
-  - 财富与勋章快照：`wealth_level`（当刻全站荣耀等级）、`guard_level`（`1`=总督，`2`=提督，`3`=舰长）、`medal_ruid`（所戴勋章归属主播 UID）、`medal_room_id`、`medal_name`、`medal_level`。
+  - 财富与勋章快照：`wealth_level`（当刻全站荣耀等级）、`guard_level`（本房大航海等级：`1`=总督，`2`=提督，`3`=舰长；不再把外房勋章或点亮标记混入本房大航海）、`medal_ruid`（本房展示位勋章归属主播 UID）、`medal_room_id`、`medal_name`、`medal_level`；以及 `worn_medal_ruid`、`worn_medal_name`、`worn_medal_level`、`worn_medal_guard_level`（观众全站实际佩戴勋章及对应归属主播的大航海等级，来自 `SEND_GIFT_V2` / `SEND_GIFT` 的外层 `medal_info`，在闭外牌房仍会透传）。
   - 付费与内容载荷：`paid_milli_yuan`（消费者实付千分元；银瓜子恒为 `0`，盲盒取原盒投入价×数量，大航海优先取 `USER_TOAST_MSG_V2` 实付折扣价）、`output_milli_yuan`（开出或展示面值千分元，对齐 `gift-output-v1`）、`coin_type`（`'gold'` / `'silver'`）、`gift_id`、`gift_name`、`blind_orig_name`、`quantity`、`content_text`（弹幕正文或 SC 留言）、`source_ref`（如 `raw:1024:0`）。
 - **`dim_users` 与 `v_unique_face_uid`（全局跨房用户字典）**
   - `dim_users`：`uid`（主键）、`uid_md5`、`uid_crc32`、`latest_uname`、`first_char`、`max_wealth_level`（跨房历史最高荣耀等级）、`first_seen_ts`、`last_seen_ts`。
-  - `dim_rooms`：`room_id`（规范长房号主键）、`anchor_uid`（本房主播 UID）、`short_room_id`（B 站靓号短房号，无短号时为 `NULL`）、`room_label`（主播名称）、`track_category`（赛道分类，如 `'virtual_music'` / `'virtual_gaming'` / `'virtual_talk'`，未分类为 `NULL`）、`allows_ext_medal`（`1`=实测允许展示外房粉丝牌，`0`=服务端已剥离外房牌或未观测到外房牌）。
+  - `dim_rooms`：`room_id`（规范长房号主键）、`anchor_uid`（本房主播 UID）、`short_room_id`（B 站靓号短房号，无短号时为 `NULL`）、`room_label`（主播名称）、`track_category`（赛道分类，如 `'virtual_music'` / `'virtual_gaming'` / `'virtual_talk'`，未分类为 `NULL`）、`allows_ext_medal`（`1`=公屏非礼物互动 `danmaku`/`entry`/`like` 实测允许展示外房粉丝牌，`0`=服务端仅展示本房牌或未观测到外房牌）。
   - `v_unique_face_uid`：从 `dim_user_faces` 聚合筛出全局仅绑定唯一 1 个 `uid` 的 `face_sha1`。
 - **`fact_transcripts`（终审语音与演唱分段表）**
   - 主键 `(session_key, seq)`；`start_ts`、`end_ts`（UTC 秒）；`activity_label`（`'singing'` / `'speaking'` / `'mixed'` / `'unknown'`）；`music_source`（`'probable_live'` 现场演唱 / `'recording'` 播放录音 / `'uncertain'` / `'none'`）；`song_title`（已核验曲名）；`text`（优先取音乐或杂谈终审精修后的 `corrected_text`）。
 - **`fact_session_presence`（人×场次汇总宽表）**
-  - 主键 `(session_key, actor_key)`；记录单场内该观众的 `resolved_uid`、`first_event_ts`、`last_event_ts`、`entry_count`、`danmaku_count`、`like_count`、`gift_event_count`、`paid_milli_yuan`、`output_milli_yuan`、`max_wealth_level`、`guard_level` 及场内末次非空勋章 `medal_ruid` / `medal_name` / `medal_level`。
+  - 主键 `(session_key, actor_key)`；记录单场内该观众的 `resolved_uid`、`first_event_ts`、`last_event_ts`、`entry_count`、`danmaku_count`、`like_count`、`gift_event_count`、`paid_milli_yuan`、`output_milli_yuan`、`max_wealth_level`、`guard_level`、场内末次非空展示勋章 `medal_ruid` / `medal_room_id` / `medal_name` / `medal_level`，以及末次非空全站佩戴勋章 `worn_medal_ruid` / `worn_medal_name` / `worn_medal_level` / `worn_medal_guard_level`。
 - **`fact_room_metrics`（每分钟房间状态时间序列）**
   - 主键 `(session_key, minute_ts)`，其中 `minute_ts = int(ts // 60) * 60`（UTC 整分秒戳），取该分钟桶内最新有效观测：`online_count`（`ONLINE_RANK_COUNT.data.online_count` 同屏高能在线人数）、`watched_count`（`WATCHED_CHANGE.data.num` 累计看过人次）、`fans_count`（`ROOM_REAL_TIME_MESSAGE_UPDATE.data.fans` 关注数）、`fans_club_count`（`data.fans_club` 粉丝团人数，缺测保留 `NULL`）。
 - **`fact_cohost_intervals`（PK 对战、惩罚与语音连麦状态区间表）**
@@ -56,10 +56,13 @@
   - `info[7]`：本房大航海等级（`0`/`1`/`2`/`3`）。
   - `info[16]`：`[wealth_level, ...]` 全站荣耀等级（未登录态下明文保留）。
 - **`SEND_GIFT_V2`（`data.pb` Base64 编码 Protobuf，对应 `warehouse_protocol.py` 中 `WareGift`）**
-  - 顶层：`1=uid`、`2=uname`、`3=face`（头像 URL）、`4=batch_combo_id`、`8=medal_info`（`1=target_id` 主播 UID、`5=medal_level`、`6=medal_name`、`11=guard_level`、`12=anchor_roomid`）、`19=is_mystery`。
+  - **双灯牌并存结构**：同一条送礼报文同时携带两个不同语义的勋章槽位——`15.3=sender.medal` 是**本房展示位勋章**（受房间是否允许外牌开关过滤：闭外牌房里无本房牌为空、有本房牌强制显示本房牌），而 `8=medal_info`（`OuterMedal`）是观众**全站实际佩戴勋章**（即便在闭外牌房里仍原样透传）。
+  - 顶层：`1=uid`、`2=uname`、`3=face`（头像 URL）、`4=batch_combo_id`、`8=medal_info`（`1=target_id` 所戴勋章归属主播 UID、`5=medal_level`、`6=medal_name`、`11=is_lighted` 点亮标记 0/1、`12=guard_level` 所戴勋章归属主播的大航海等级——**注意 `field 11` 不是大航海等级，`field 12` 不是 `anchor_roomid`**）、`19=is_mystery`。
   - `9=blind_gift`（盲盒结构）：`2=original_gift_id`、`3=original_gift_name`、`6=original_gift_price`（盲盒原盒单价，千分元/金瓜子）。
   - `10=items`（repeated 原子结果明细）：`1=gift_id`、`2=gift_name`、`3=num`、`5=price`（单价或盲盒开出结果单价）、`7=total_coin`、`8=coin_type`（`'gold'`/`'silver'`）、`9=tid`（订单号）、`10=timestamp`、`12=batch_combo_id`（格式 `batch:gift:combo_id:<32位MD5(uid)或实名UID>:<ruid>:<gift_id>:<ts>`）。
-  - `15=sender`（发送者 `uinfo`）：`1=uid`、`2.1=base.name`、`2.2=base.face`（自定义头像 URL）、`2.4=base.is_mystery`、`3=medal`（`1=name`、`2=level`、`10=ruid`、`11=guard_level`）、`4.1=wealth.level`、`6.1=guard.level`。
+  - `15=sender`（发送者 `uinfo`）：`1=uid`、`2.1=base.name`、`2.2=base.face`（自定义头像 URL）、`2.4=base.is_mystery`、`3=medal`（`1=name`、`2=level`、`9=is_lighted`、`10=ruid`、`11=guard_level` 该勋章归属主播的大航海等级）、`4.1=wealth.level`、`6.1=guard.level`（本房大航海等级，送礼包中常缺省）。
+- **`INTERACT_WORD_V2`（`data.pb` Base64 编码 Protobuf，对应 `warehouse_protocol.py` 中 `WareInteract`）**
+  - `9=fans_medal`：`1=target_id`、`2=medal_level`、`3=medal_name`、`8=is_lighted`、`9=guard_level`、`12=anchor_roomid`；`16=guard_type` 与 `22.6.1=uinfo.guard.level` 为本房大航海等级。
 - **`ONLINE_RANK_V3`（`data.pb` Base64 Protobuf `WareRank` 或同结构 JSON）**
   - `1=rank_type`（如 `'gold-rank'`）、`2=list`、`3=online_list`。即使在未登录态下，榜单内 `RankUser` 仍下发明文 `1=uid`、`2=face`、`3=score`（本场贡献值字符串，`1 贡献值 = 100 金瓜子 = 0.1 元`）、`4=uname`、`6=guard_level` 及 `8=uinfo`（`8.4.1=wealth.level`）。
 - **`ENTRY_EFFECT` / `ENTRY_EFFECT_MUST_RECEIVE`（JSON `data`）**
@@ -69,8 +72,12 @@
 
 ## 三、八大必防数据解释陷阱
 
-### 陷阱 1：服务端外房粉丝牌剥离
-多数直播间开启了仅展示本房勋章开关，平台服务端在下发弹幕、入场与点赞报文前已直接清空外房 `medal` 字段，并非前端遮罩隐藏。当 `dim_rooms.allows_ext_medal = 0` 时，严禁把观众 `medal_ruid IS NULL` 判读为专一单推人或无外房牌新粉；跨房偏好只能依据多房真实共现记录（`fact_session_presence` 跨 `room_id` 聚合）或外部关注列表 `ext_user_followings` 判断。
+### 陷阱 1：闭外牌房的双灯牌口径、换牌误判与旧版 `OuterMedal` 错位
+直播间存在「仅展示本房勋章（闭外牌）」与「允许展示外房勋章（开外牌）」两种服务端策略，且不同事件类型表现不同：
+1. **事件分层**：在闭外牌房，服务端对 `danmaku`、`entry`、`like` 会直接清空或替换为本房牌（无本房牌为空，有本房牌则强制展示本房牌，公屏不可见外牌）；但 `SEND_GIFT_V2` / `SEND_GIFT` 的外层 `medal_info` 仍会透传用户全站实际佩戴牌（v3 数仓单独落入 `worn_medal_*` 列）。
+2. **严禁把房间策略差误判为「换牌子」**：同一观众同一天在闭外牌房显示本房牌、在开外牌房或 `worn_medal_*` 显示外房牌，只代表两个房间的展示规则不同，**完全不能证明他换过或切回过灯牌**。要证明观众主动换牌，必须比较同一开外牌房（或同口径 `worn_medal_ruid`）前后两个时间点的变化。
+3. **本房大航海 vs 佩戴牌归属主播的大航海**：`medal.guard_level` 与 `worn_medal_guard_level` 标识的是**该勋章归属主播**的大航海身份，不能在跨房时直接当成本房总督/提督/舰长。
+4. **旧版数仓（`extractor_version <= 2`）兼容防坑**：尚未重入到 v3 的历史场次存在两类旧解析缺陷——(a) `WareGift.OuterMedal` 曾把 `field 11`（`is_lighted`）误解为 `guard_level`、把 `field 12`（`guard_level`）误解为 `anchor_roomid`，导致未上舰的亮牌送礼人出现假 `guard_level = 1`（假总督）且 `medal_room_id` 出现 `'1'/'2'/'3'`；(b) `dim_rooms.allows_ext_medal` 曾受 `gift` 事件污染而对所有收过礼的房间虚高为 `1`。查询未重入的旧库时，务必按范式 4 用 `kind IN ('danmaku', 'entry')` 实测房间是否真开外牌，核验总督/提督身份以 `danmaku`、`entry`、`guard` 购买或舰队快照交叉印证；且当房间为闭外牌时，严禁把 `medal_ruid IS NULL` 判读为专一单推人。
 
 ### 陷阱 2：短房号与规范长房号不一致
 老号段直播间的采集配置键 `room_id` 常为页面短号（如 `123456`），而粉丝勋章 `anchor_roomid` 与 `PK_INFO.data.members[].room_id` 返回平台规范长房号（如 `12345600`）。判断观众是否佩戴本房勋章时，严禁直接用 `medal_room_id = room_id` 比对，一律比对勋章归属主播 UID：`medal_ruid = dim_rooms.anchor_uid`。
@@ -90,8 +97,10 @@
 ### 陷阱 7：公共装扮头像与多人撞图
 `/bfs/garb/` 官方装扮头像、`/bfs/baselabs/` 装扮图、`noface` 默认灰头以及热门动漫网图会被多名无关观众同时使用。严禁直接拿原始头像 URL 做 1:1 身份合并；基于头像认领 UID 必须走已剔除公共前缀且满足全局唯一约束（`COUNT(DISTINCT uid) = 1`）的 `v_unique_face_uid`，未解出事件按 `clue_face_sha1` 做同场盲盒与弹幕探索关联时也须排除 `dim_user_faces` 中已知多人共用的哈希。
 
-### 陷阱 8：接收时钟偏差与 PK/连麦多人混音边界
-`time_source = 'received'` 的事件（如 `LIKE_INFO_V3_CLICK`、`ENTRY_EFFECT`）仅记录本机收到 WebSocket 帧的时刻，不可与 `time_source = 'event'` 的弹幕或礼物做亚秒级先后因果排序。同时 `fact_transcripts` 来自房间混流音频转写，不含全局说话人分离；凡落入 `fact_cohost_intervals` 中 `kind IN ('pk', 'pk_punish', 'voice_join')` 区间的转写文本，均可能混有对手主播或连麦观众的说话声，分析主播个人话术时必须联表识别并标注多说话人窗口。
+### 陷阱 8：接收时钟偏差、ASR 场次时间轴漂移与 PK/连麦多人混音边界
+1. **接收时钟偏差**：`time_source = 'received'` 的事件（如 `LIKE_INFO_V3_CLICK`、`ENTRY_EFFECT`）仅记录本机收到 WebSocket 帧的时刻，不可与 `time_source = 'event'` 的弹幕或礼物做亚秒级先后因果排序。
+2. **ASR 与弹幕的场次级时钟漂移**：离线分段转写若以录音文件名前缀时刻作起点、而首段音频因建连等待晚于文件创建才收到首帧（实测首段 `mtime - duration` 可晚于文件名时间戳数分钟），整场 `fact_transcripts.start_ts` 会相对实时弹幕出现数十秒至数分钟的系统性前移或滞后。**做「主播刚说完 X → 观众发弹幕/送礼 Y」的精细因果归因前，必须先找 2–3 组明确的一问一答锚点核对本场 ASR 与弹幕的真实偏移量**，切忌直接按裸 `start_ts` 强行配对。
+3. **PK/连麦多人混音**：`fact_transcripts` 来自房间混流音频转写，不含全局说话人分离；凡落入 `fact_cohost_intervals` 中 `kind IN ('pk', 'pk_punish', 'voice_join')` 区间的转写文本，均可能混有对手主播或连麦观众的说话声，分析主播个人话术时必须联表识别并标注多说话人窗口。
 
 ## 四、标准 SQL 查询范式示例
 
@@ -285,4 +294,45 @@ JOIN room_actors b
 WHERE a.room_id = '123456'
   AND b.room_id = '654321'
 ORDER BY (a.paid_milli_total + b.paid_milli_total) DESC;
+```
+
+### 范式 4：实测区分真·开外牌房与闭外牌房，并查看观众全站真实佩戴牌
+
+在同时存在 v2 历史场次与 v3 新场次的混合库中，直接用 `danmaku` / `entry` 的展示勋章即可可靠判断房间是否真开外牌；要追查观众在闭外牌房送礼时实际佩戴的外站本家牌，查询 `worn_medal_*`（v3）：
+
+```sql
+-- 1) 按非礼物互动实测各房间是否真允许公屏展示外房勋章
+SELECT
+    r.room_id,
+    r.room_label,
+    r.allows_ext_medal,
+    SUM(CASE WHEN e.medal_ruid = r.anchor_uid THEN 1 ELSE 0 END) AS own_display_events,
+    SUM(CASE WHEN e.medal_ruid IS NOT NULL AND r.anchor_uid IS NOT NULL AND e.medal_ruid != r.anchor_uid THEN 1 ELSE 0 END) AS ext_display_events
+FROM dim_rooms r
+JOIN fact_events e
+  ON e.room_id = r.room_id
+ AND e.kind IN ('danmaku', 'entry')
+GROUP BY r.room_id, r.room_label, r.allows_ext_medal
+ORDER BY ext_display_events DESC;
+
+-- 2) 追查某位观众在各房的展示牌 vs 全站实际佩戴牌（不把房间规则差异误判为换牌）
+SELECT
+    strftime('%Y-%m-%d', e.event_ts + 28800, 'unixepoch') AS bj_date,
+    r.room_label,
+    e.kind,
+    e.medal_name AS display_medal,
+    e.medal_level AS display_level,
+    e.worn_medal_name AS worn_medal,
+    e.worn_medal_level AS worn_level,
+    e.worn_medal_guard_level AS worn_guard,
+    COUNT(*) AS events
+FROM v_resolved_events e
+JOIN dim_rooms r ON r.room_id = e.room_id
+WHERE e.session_key IN (
+    SELECT DISTINCT session_key FROM fact_session_presence WHERE resolved_uid = 880001
+)
+  AND e.resolved_uid = 880001
+  AND (e.medal_name IS NOT NULL OR e.worn_medal_name IS NOT NULL)
+GROUP BY bj_date, r.room_label, e.kind, e.medal_name, e.medal_level, e.worn_medal_name, e.worn_medal_level, e.worn_medal_guard_level
+ORDER BY bj_date, r.room_label, e.kind;
 ```

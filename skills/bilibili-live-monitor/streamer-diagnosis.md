@@ -81,9 +81,10 @@
 |---|---|---|
 | 盲盒面值与实付混用 | 用 `output_milli_yuan` 算客单价，开出高价礼物时人均消费严重虚高 | 衡量观众真实花费一律用 `paid_milli_yuan`；仅分析开盒盈亏刺激或对齐前端展示时用 `output_milli_yuan` |
 | 原始报文重复记账 | 直接累加 `raw_events` 中的 `SEND_GIFT`+`COMBO_SEND` 或 `GUARD_BUY`+`USER_TOAST_MSG`，流水翻倍 | 所有统计一律查已完成订单去重的 `v_resolved_events` / `fact_session_presence` |
-| 外房牌剥离误判 | `allows_ext_medal = 0` 的房间把 `medal_ruid IS NULL` 误判为「纯新粉/专一单推」 | 跨房属性必须跨 `room_id` 聚合 `fact_session_presence`，严禁单凭空勋章字段推断 |
+| 外房牌剥离与换牌误判 | 在闭外牌房把 `medal_ruid IS NULL` 误判为「单推/新粉」，或把闭外牌房显示本房牌 vs 开外牌房/`SEND_GIFT_V2` 露外牌误判为「切回老牌子」，或盲信未重入旧库的 `allows_ext_medal = 1` 与 `gift.guard_level = 1` | 跨房属性必须跨 `room_id` 聚合 `fact_session_presence`；判断房间是否真开外牌看 `danmaku`/`entry` 外牌实测，判断换牌只比较同一开外牌房或同口径 `worn_medal_ruid` 的前后变化（详见 `data-interpretation.md` 陷阱 1） |
 | 短长房号错配 | 用 `medal_room_id = room_id` 判本房牌，把老号段短房号全判成外房牌 | 一律按 `medal_ruid = dim_rooms.anchor_uid` 判定 |
 | 旁路读 raw ASR | 直接读未校正转写，把错别字（如歌名/人名误识别）当成主播口误 | 优先读 `fact_transcripts.text`（已叠加终审修订），无终审时显式标注为未校正 raw |
+| ASR 与弹幕时间轴漂移 | 离线分段录音首段晚于文件名前缀才收到首帧，导致整场 `fact_transcripts.start_ts` 相对实时弹幕漂移数十秒至数分钟，拿裸时间戳配对把无关发言张冠李戴 | 做语音-弹幕精细因果归因前，先核对 2–3 组明确的一问一答锚点确认本场时间偏移量，再对齐上下文（详见 `data-interpretation.md` 陷阱 8） |
 | PK 混音错归因 | 把 PK 对手主播或连麦观众的话算到目标主播头上 | 联表 `fact_cohost_intervals`，凡落入 `pk`/`pk_punish`/`voice_join` 窗口的转写必须标注多人混音 |
 | 单笔离群值带偏诊断 | 某场恰好有 50+ 级大佬路过砸一笔大礼，把偶发运气当成常态打法 | 同时汇报中位数与剔除 Top 1 离群事件后的常规基线，单次爆发不直接归因为常态方法 |
 | 凭直觉编造日历规律 | 假定「发薪日（如 10/15 号）打赏更高」并建议主播卡发薪日冲榜 | 实测控制房间与个人固定效应后发薪日无显著抬升；任何周期规律必须先在本房历史数据上验证 |
