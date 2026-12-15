@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from . import offline_asr
 from .live_share import atomic_json, epoch, iso
 from .live_share_control import load_config
-from .session_offline import recording_files
+from .session_offline import assign_wall_starts, recording_files
 
 
 def prepare(config, cutoff):
@@ -41,8 +41,19 @@ def prepare(config, cutoff):
             else:
                 skipped.append({'path': str(path), 'reason': row['sealed'], 'wall_start': cursor})
             cursor, previous = end, index
+    calibrated = assign_wall_starts(rows, config['recording_segment_seconds'], cutoff)
+    if calibrated:
+        kept = []
+        for row in rows:
+            dur = float(row.get('duration_sec') or config['recording_segment_seconds'])
+            if row['wall_start'] + dur <= cutoff:
+                kept.append(row)
+            else:
+                skipped.append({'path': row['path'], 'reason': 'after_cutoff_calibrated', 'wall_start': row['wall_start']})
+        rows = kept
     return {'cutoff': cutoff, 'rows': rows, 'skipped': skipped,
-            'mapping': 'filename UTC + preceding media durations (estimated)'}
+            'mapping': ('mtime-calibrated live segments (with filename UTC fallback)' if calibrated
+                        else 'filename UTC + preceding media durations (estimated)')}
 
 
 def export(config, out, manifest):

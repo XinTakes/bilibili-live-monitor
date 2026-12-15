@@ -410,3 +410,51 @@ def _wav(path, frames):
         handle.setsampwidth(2)
         handle.setframerate(16000)
         handle.writeframes(frames)
+
+
+def test_assign_wall_starts_calibrates_startup_and_midstream_stalls_safely():
+    from bilibili_live_monitor.session_offline import assign_wall_starts
+
+    run_start = 1796365562.0
+    cutoff = run_start + 3000.0
+
+    # 1) 首帧等待 266s + 中途卡顿 40s：实时封口满足相邻间隔，应精确前推校准且单调无重叠
+    rows = [
+        {'run_start': run_start, 'run_group': 'g1', 'segment_index': 0, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 266.0 + 300.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g1', 'segment_index': 1, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 266.0 + 600.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g1', 'segment_index': 2, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 266.0 + 40.0 + 900.0) * 1e9)},
+    ]
+    assert assign_wall_starts(rows, 300, cutoff) is True
+    assert rows[0]['wall_start'] == pytest.approx(run_start + 266.0, abs=0.1)
+    assert rows[1]['wall_start'] == pytest.approx(run_start + 566.0, abs=0.1)
+    assert rows[2]['wall_start'] == pytest.approx(run_start + 906.0, abs=0.1)
+
+    # 2) 批量复制/恢复导致多段 mtime 集中在同一时刻：必须拒绝校准，保留原始文件名锚点
+    copied = [
+        {'run_start': run_start, 'run_group': 'g2', 'segment_index': 0, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 1500.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g2', 'segment_index': 1, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 1501.0) * 1e9)},
+    ]
+    assert assign_wall_starts(copied, 300, cutoff) is False
+    assert [r['wall_start'] for r in copied] == [run_start, run_start + 300.0]
+
+    # 3) 正常无卡顿（偏移 <= 15s）或单片段场次、超出 cutoff+60s 的事后改写文件：保持原锚点不变
+    normal = [
+        {'run_start': run_start, 'run_group': 'g3', 'segment_index': 0, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 295.0) * 1e9)},
+        {'run_start': run_start, 'run_group': 'g3', 'segment_index': 1, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((run_start + 595.0) * 1e9)},
+    ]
+    assert assign_wall_starts(normal, 300, cutoff) is False
+    assert [r['wall_start'] for r in normal] == [run_start, run_start + 300.0]
+
+    late_single = [
+        {'run_start': run_start, 'run_group': 'g4', 'segment_index': 0, 'size': 1000,
+         'sealed': 'sealed_readable', 'duration_sec': 300.0, 'mtime_ns': int((cutoff + 600.0) * 1e9)},
+    ]
+    assert assign_wall_starts(late_single, 300, cutoff) is False
+    assert late_single[0]['wall_start'] == run_start

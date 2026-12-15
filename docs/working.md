@@ -1115,3 +1115,9 @@
 - 隔离跨房大航海等级：仅当勋章归属主播与当前房主播一致时才将勋章自带 `guard_level` 视作本房大航海，避免外房舰长/提督污染本房 `guard_level`。
 - 修正 `dim_rooms.allows_ext_medal` 判定与重入自愈：仅统计非礼物展示事件（`danmaku` / `entry` / `like`），场次入库或重入后按本房全量非礼物事件重算，自动清除 v2 历史库因礼物外牌泄露造成的虚高 `1`。
 - 同步更新 `skills/bilibili-live-monitor/data-interpretation.md` 与 `streamer-diagnosis.md`：补充闭外牌房双灯牌口径、反换牌误判规则、旧版 v2 兼容避坑、离线分段 ASR 场次级时间轴漂移核验及只读 SQL 范式。
+
+# 离线转写分段壁钟起点校准（2026-12-15）
+
+- 在 `session_offline.py` 新增 `assign_wall_starts()` 并复用于 `session_backfill.py`：当同一录制组的已封口片段满足多段实时封口节奏校验（`>= 2` 段、`mtime <= cutoff + 60s`、相邻封口间隔 `>= duration - 15s`）且某段 `mtime_ns/1e9 - duration_sec` 领先累计游标超过 `15s` 时，按 `mtime - duration` 自动前推校准 `wall_start`，修正建连首帧等待（数分钟级）与推流中途卡顿累积导致的整场/后半场 ASR 时间轴前移。
+- 批量复制、归档恢复或改写过 `mtime` 的文件因不满足相邻封口间隔或 `cutoff` 边界校验自动回退原文件名前缀锚点；正常无卡顿场次（偏移 `<= 15s`）与单片段场次保持原样不变。
+- 在 `tests/test_offline_asr.py` 补充首帧延迟、中途卡顿、批量复制拒绝与正常/超界回退回归测试，并同步更新 `skills/bilibili-live-monitor/data-interpretation.md`。
