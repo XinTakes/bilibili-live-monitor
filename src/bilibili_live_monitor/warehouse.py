@@ -33,7 +33,7 @@ from .warehouse_protocol import (
     uid_md5,
 )
 
-EXTRACTOR_VERSION = 2
+EXTRACTOR_VERSION = 3
 
 WAREHOUSE_DDL = """
 PRAGMA journal_mode = WAL;
@@ -144,6 +144,10 @@ CREATE TABLE IF NOT EXISTS fact_events (
     medal_room_id      TEXT,
     medal_name         TEXT,
     medal_level        INTEGER,
+    worn_medal_ruid        INTEGER,
+    worn_medal_name        TEXT,
+    worn_medal_level       INTEGER,
+    worn_medal_guard_level INTEGER,
     gift_id            TEXT,
     gift_name          TEXT,
     blind_orig_name    TEXT,
@@ -161,6 +165,80 @@ CREATE INDEX IF NOT EXISTS idx_events_md5 ON fact_events(clue_md5) WHERE clue_md
 CREATE INDEX IF NOT EXISTS idx_events_face ON fact_events(clue_face_sha1) WHERE clue_face_sha1 IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_crc32 ON fact_events(room_id, clue_crc32) WHERE clue_crc32 IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS fact_room_metrics (
+    session_key       TEXT NOT NULL REFERENCES dim_sessions(session_key) ON DELETE CASCADE,
+    minute_ts         INTEGER NOT NULL,
+    room_id           TEXT NOT NULL,
+    online_count      INTEGER,
+    watched_count     INTEGER,
+    fans_count        INTEGER,
+    fans_club_count   INTEGER,
+    PRIMARY KEY (session_key, minute_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_room_metrics_room_time ON fact_room_metrics(room_id, minute_ts);
+
+CREATE TABLE IF NOT EXISTS fact_cohost_intervals (
+    session_key       TEXT NOT NULL REFERENCES dim_sessions(session_key) ON DELETE CASCADE,
+    interval_seq      INTEGER NOT NULL,
+    room_id           TEXT NOT NULL,
+    kind              TEXT NOT NULL,
+    start_ts          REAL NOT NULL,
+    end_ts            REAL NOT NULL,
+    battle_id         TEXT,
+    opponent_uid      INTEGER,
+    opponent_room_id  TEXT,
+    opponent_uname    TEXT,
+    raw_summary_json  TEXT NOT NULL,
+    PRIMARY KEY (session_key, interval_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_cohost_session_time ON fact_cohost_intervals(session_key, start_ts, end_ts);
+CREATE INDEX IF NOT EXISTS idx_cohost_room_time ON fact_cohost_intervals(room_id, start_ts, end_ts);
+
+CREATE TABLE IF NOT EXISTS fact_session_presence (
+    session_key        TEXT NOT NULL REFERENCES dim_sessions(session_key) ON DELETE CASCADE,
+    actor_key          TEXT NOT NULL,
+    room_id            TEXT NOT NULL,
+    resolved_uid       INTEGER,
+    first_event_ts     REAL NOT NULL,
+    last_event_ts      REAL NOT NULL,
+    entry_count        INTEGER NOT NULL DEFAULT 0,
+    danmaku_count      INTEGER NOT NULL DEFAULT 0,
+    like_count         INTEGER NOT NULL DEFAULT 0,
+    gift_event_count   INTEGER NOT NULL DEFAULT 0,
+    paid_milli_yuan    INTEGER NOT NULL DEFAULT 0,
+    output_milli_yuan  INTEGER NOT NULL DEFAULT 0,
+    max_wealth_level   INTEGER NOT NULL DEFAULT 0,
+    guard_level        INTEGER,
+    medal_ruid         INTEGER,
+    medal_room_id      TEXT,
+    medal_name         TEXT,
+    medal_level        INTEGER,
+    worn_medal_ruid        INTEGER,
+    worn_medal_name        TEXT,
+    worn_medal_level       INTEGER,
+    worn_medal_guard_level INTEGER,
+    PRIMARY KEY (session_key, actor_key)
+);
+CREATE INDEX IF NOT EXISTS idx_presence_uid ON fact_session_presence(resolved_uid) WHERE resolved_uid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_presence_room ON fact_session_presence(room_id, session_key);
+
+CREATE TABLE IF NOT EXISTS ext_user_followings (
+    uid               INTEGER NOT NULL REFERENCES dim_users(uid),
+    target_mid        INTEGER NOT NULL,
+    followed_mtime    INTEGER,
+    PRIMARY KEY (uid, target_mid)
+);
+
+CREATE TABLE IF NOT EXISTS dim_up_profiles (
+    mid               INTEGER PRIMARY KEY,
+    uname             TEXT,
+    official_verify   TEXT,
+    top_partition     TEXT,
+    updated_ts        REAL
+);
+"""
+
+V_RESOLVED_EVENTS_DDL = """
 DROP VIEW IF EXISTS v_resolved_events;
 CREATE VIEW v_resolved_events AS
 SELECT
@@ -211,74 +289,6 @@ LEFT JOIN dim_users u_face_user
            AND (e.clue_first_char IS NULL OR u_face_user.first_char IS NULL OR e.clue_first_char = u_face_user.first_char)
        )
    );
-
-CREATE TABLE IF NOT EXISTS fact_room_metrics (
-    session_key       TEXT NOT NULL REFERENCES dim_sessions(session_key) ON DELETE CASCADE,
-    minute_ts         INTEGER NOT NULL,
-    room_id           TEXT NOT NULL,
-    online_count      INTEGER,
-    watched_count     INTEGER,
-    fans_count        INTEGER,
-    fans_club_count   INTEGER,
-    PRIMARY KEY (session_key, minute_ts)
-);
-CREATE INDEX IF NOT EXISTS idx_room_metrics_room_time ON fact_room_metrics(room_id, minute_ts);
-
-CREATE TABLE IF NOT EXISTS fact_cohost_intervals (
-    session_key       TEXT NOT NULL REFERENCES dim_sessions(session_key) ON DELETE CASCADE,
-    interval_seq      INTEGER NOT NULL,
-    room_id           TEXT NOT NULL,
-    kind              TEXT NOT NULL,
-    start_ts          REAL NOT NULL,
-    end_ts            REAL NOT NULL,
-    battle_id         TEXT,
-    opponent_uid      INTEGER,
-    opponent_room_id  TEXT,
-    opponent_uname    TEXT,
-    raw_summary_json  TEXT NOT NULL,
-    PRIMARY KEY (session_key, interval_seq)
-);
-CREATE INDEX IF NOT EXISTS idx_cohost_session_time ON fact_cohost_intervals(session_key, start_ts, end_ts);
-CREATE INDEX IF NOT EXISTS idx_cohost_room_time ON fact_cohost_intervals(room_id, start_ts, end_ts);
-
-CREATE TABLE IF NOT EXISTS fact_session_presence (
-    session_key        TEXT NOT NULL REFERENCES dim_sessions(session_key) ON DELETE CASCADE,
-    actor_key          TEXT NOT NULL,
-    room_id            TEXT NOT NULL,
-    resolved_uid       INTEGER,
-    first_event_ts     REAL NOT NULL,
-    last_event_ts      REAL NOT NULL,
-    entry_count        INTEGER NOT NULL DEFAULT 0,
-    danmaku_count      INTEGER NOT NULL DEFAULT 0,
-    like_count         INTEGER NOT NULL DEFAULT 0,
-    gift_event_count   INTEGER NOT NULL DEFAULT 0,
-    paid_milli_yuan    INTEGER NOT NULL DEFAULT 0,
-    output_milli_yuan  INTEGER NOT NULL DEFAULT 0,
-    max_wealth_level   INTEGER NOT NULL DEFAULT 0,
-    guard_level        INTEGER,
-    medal_ruid         INTEGER,
-    medal_room_id      TEXT,
-    medal_name         TEXT,
-    medal_level        INTEGER,
-    PRIMARY KEY (session_key, actor_key)
-);
-CREATE INDEX IF NOT EXISTS idx_presence_uid ON fact_session_presence(resolved_uid) WHERE resolved_uid IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_presence_room ON fact_session_presence(room_id, session_key);
-
-CREATE TABLE IF NOT EXISTS ext_user_followings (
-    uid               INTEGER NOT NULL REFERENCES dim_users(uid),
-    target_mid        INTEGER NOT NULL,
-    followed_mtime    INTEGER,
-    PRIMARY KEY (uid, target_mid)
-);
-
-CREATE TABLE IF NOT EXISTS dim_up_profiles (
-    mid               INTEGER PRIMARY KEY,
-    uname             TEXT,
-    official_verify   TEXT,
-    top_partition     TEXT,
-    updated_ts        REAL
-);
 """
 
 _IDENTITY_COMMANDS = (
@@ -373,6 +383,26 @@ def open_warehouse(path: Path) -> sqlite3.Connection:
     cur_cols = {row[1] for row in conn.execute('PRAGMA table_info(meta_source_cursors)')}
     if 'extractor_version' not in cur_cols:
         conn.execute('ALTER TABLE meta_source_cursors ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1')
+    ev_cols = {row[1] for row in conn.execute('PRAGMA table_info(fact_events)')}
+    for col_name, col_type in (
+        ('worn_medal_ruid', 'INTEGER'),
+        ('worn_medal_name', 'TEXT'),
+        ('worn_medal_level', 'INTEGER'),
+        ('worn_medal_guard_level', 'INTEGER'),
+    ):
+        if col_name not in ev_cols:
+            conn.execute(f'ALTER TABLE fact_events ADD COLUMN {col_name} {col_type}')
+    pres_cols = {row[1] for row in conn.execute('PRAGMA table_info(fact_session_presence)')}
+    for col_name, col_type in (
+        ('worn_medal_ruid', 'INTEGER'),
+        ('worn_medal_name', 'TEXT'),
+        ('worn_medal_level', 'INTEGER'),
+        ('worn_medal_guard_level', 'INTEGER'),
+    ):
+        if col_name not in pres_cols:
+            conn.execute(f'ALTER TABLE fact_session_presence ADD COLUMN {col_name} {col_type}')
+    # 所有表列迁移完成后统一创建/刷新视图，避免重复 DDL 与字符串切片依赖。
+    conn.executescript(V_RESOLVED_EVENTS_DDL)
     conn.execute('PRAGMA foreign_keys = ON')
     return conn
 
@@ -1206,7 +1236,6 @@ def _ingest_completed_session(
                     if extracted is not None:
                         batch.add(extracted[0], extracted[1], None, 0, epoch(at_utc))
 
-    norm_events = extract_session_events(room_id, start_ts, cutoff_ts, raw_rows, tl_rows)
     metric_rows = extract_room_metrics(room_id, start_ts, cutoff_ts, raw_rows)
 
     reg_meta = registry.lookup(
@@ -1259,6 +1288,9 @@ def _ingest_completed_session(
         else _pick_short_room_id(canonical_room_id, all_candidate_rids)
     )
 
+    norm_events = extract_session_events(
+        room_id, start_ts, cutoff_ts, raw_rows, tl_rows, anchor_uid=known_anchor,
+    )
     cohost_rows = extract_cohost_intervals(
         room_id,
         start_ts,
@@ -1267,16 +1299,18 @@ def _ingest_completed_session(
         platform_room_id=platform_room_id,
         anchor_uid=known_anchor,
     )
-    observed_medal_ruids = {ev['medal_ruid'] for ev in norm_events if ev.get('medal_ruid')}
+    # 仅依据公屏非礼物互动判定房间是否允许展示外房粉丝牌，避免受 SEND_GIFT_V2 外层 medal_info 污染。
+    ext_probe_events = [ev for ev in norm_events if ev.get('kind') in ('danmaku', 'entry', 'like')]
+    observed_medal_ruids = {ev['medal_ruid'] for ev in ext_probe_events if ev.get('medal_ruid')}
     self_room_aliases = {x for x in (room_id, platform_room_id, canonical_room_id, short_room_id, '0') if x}
     allows_ext = 0
     if known_anchor and any(ruid != known_anchor for ruid in observed_medal_ruids):
         allows_ext = 1
-    elif len(observed_medal_ruids) >= 2:
+    elif not known_anchor and len(observed_medal_ruids) >= 2:
         allows_ext = 1
     elif any(
         ev.get('medal_room_id') and ev['medal_room_id'] not in self_room_aliases
-        for ev in norm_events
+        for ev in ext_probe_events
     ):
         allows_ext = 1
 
@@ -1377,11 +1411,13 @@ def _ingest_completed_session(
                     is_mystery, raw_uid, raw_uname, clue_first_char, clue_md5, clue_face_sha1, clue_crc32,
                     inferred_uid, inference_method, wealth_level, guard_level,
                     medal_ruid, medal_room_id, medal_name, medal_level,
+                    worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level,
                     gift_id, gift_name, blind_orig_name, quantity, coin_type,
                     paid_milli_yuan, output_milli_yuan, content_text, source_ref
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -1395,6 +1431,8 @@ def _ingest_completed_session(
                         ev['clue_md5'], ev['clue_face_sha1'], ev['clue_crc32'],
                         ev['inferred_uid'], ev['inference_method'], ev['wealth_level'], ev['guard_level'],
                         ev['medal_ruid'], ev['medal_room_id'], ev['medal_name'], ev['medal_level'],
+                        ev.get('worn_medal_ruid'), ev.get('worn_medal_name'),
+                        ev.get('worn_medal_level'), ev.get('worn_medal_guard_level'),
                         ev['gift_id'], ev['gift_name'], ev['blind_orig_name'], ev['quantity'], ev['coin_type'],
                         ev['paid_milli_yuan'], ev['output_milli_yuan'], ev['content_text'], ev['source_ref'],
                     )
@@ -1543,7 +1581,8 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
                 session_key, actor_key, room_id, resolved_uid, first_event_ts, last_event_ts,
                 entry_count, danmaku_count, like_count, gift_event_count,
                 paid_milli_yuan, output_milli_yuan, max_wealth_level, guard_level,
-                medal_ruid, medal_room_id, medal_name, medal_level
+                medal_ruid, medal_room_id, medal_name, medal_level,
+                worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
             )
             WITH resolved AS (
                 SELECT * FROM v_resolved_events
@@ -1558,6 +1597,21 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
                            ) AS rn
                     FROM resolved
                     WHERE medal_level IS NOT NULL OR medal_name IS NOT NULL OR medal_ruid IS NOT NULL
+                )
+                WHERE rn = 1
+            ),
+            latest_worn_medal AS (
+                SELECT session_key, actor_key,
+                       worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
+                FROM (
+                    SELECT session_key, actor_key,
+                           worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY session_key, actor_key
+                               ORDER BY event_ts DESC, event_seq DESC
+                           ) AS rn
+                    FROM resolved
+                    WHERE worn_medal_level IS NOT NULL OR worn_medal_name IS NOT NULL OR worn_medal_ruid IS NOT NULL
                 )
                 WHERE rn = 1
             )
@@ -1579,10 +1633,16 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
                 m.medal_ruid,
                 m.medal_room_id,
                 m.medal_name,
-                m.medal_level
+                m.medal_level,
+                wm.worn_medal_ruid,
+                wm.worn_medal_name,
+                wm.worn_medal_level,
+                wm.worn_medal_guard_level
             FROM resolved r
             LEFT JOIN latest_medal m
                 ON r.session_key = m.session_key AND r.actor_key = m.actor_key
+            LEFT JOIN latest_worn_medal wm
+                ON r.session_key = wm.session_key AND r.actor_key = wm.actor_key
             GROUP BY r.session_key, r.actor_key
             """
         )
@@ -1594,6 +1654,60 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
         'ambiguous_danmaku_groups': ambiguous_groups,
         'presence_rows': presence_rows,
     }
+
+
+def _recompute_rooms_allows_ext_medal(wh: sqlite3.Connection, room_ids: set[str]) -> None:
+    """在房间归并与事件迁移完成后，按最终规范房间的全量非礼物互动重算 allows_ext_medal。"""
+    if not room_ids:
+        return
+    with wh:
+        for rid in sorted(room_ids):
+            row = wh.execute(
+                'SELECT anchor_uid, short_room_id FROM dim_rooms WHERE room_id = ?',
+                (rid,),
+            ).fetchone()
+            if row is None:
+                continue
+            anchor_uid, short_rid = row
+            if anchor_uid:
+                has_ext = wh.execute(
+                    """
+                    SELECT 1 FROM fact_events
+                    WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                      AND medal_ruid IS NOT NULL AND medal_ruid != ?
+                    LIMIT 1
+                    """,
+                    (rid, anchor_uid),
+                ).fetchone() is not None
+            else:
+                has_ext = (
+                    wh.execute(
+                        """
+                        SELECT COUNT(DISTINCT medal_ruid) FROM fact_events
+                        WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                          AND medal_ruid IS NOT NULL
+                        """,
+                        (rid,),
+                    ).fetchone()[0]
+                    >= 2
+                )
+            if not has_ext:
+                aliases = sorted({x for x in (rid, short_rid, '0') if x})
+                ph = ','.join('?' for _ in aliases)
+                has_ext = wh.execute(
+                    f"""
+                    SELECT 1 FROM fact_events
+                    WHERE room_id = ? AND kind IN ('danmaku', 'entry', 'like')
+                      AND medal_room_id IS NOT NULL AND medal_room_id != ''
+                      AND medal_room_id NOT IN ({ph})
+                    LIMIT 1
+                    """,
+                    (rid, *aliases),
+                ).fetchone() is not None
+            wh.execute(
+                'UPDATE dim_rooms SET allows_ext_medal = ? WHERE room_id = ?',
+                (1 if has_ext else 0, rid),
+            )
 
 
 def _reconcile_rooms_and_metadata(
@@ -1912,6 +2026,7 @@ def sync_warehouse(
             'ingested_room_metric_rows': 0,
             'ingested_cohost_intervals': 0,
         }
+        ingested_session_keys: list[str] = []
         for root in session_roots or []:
             root_path = Path(root)
             for entry in sorted(root_path.iterdir()):
@@ -1933,12 +2048,23 @@ def sync_warehouse(
                 if status == 'refreshed_talk_transcript':
                     session_stats['refreshed_talk_rows'] += res['transcripts']
                 if status == 'ingested':
+                    ingested_session_keys.append(res['session_key'])
                     session_stats['ingested_transcripts'] += res['transcripts']
                     session_stats['ingested_events'] += res['events']
                     session_stats['ingested_room_metric_rows'] += res['room_metric_rows']
                     session_stats['ingested_cohost_intervals'] += res['cohost_intervals']
 
         room_reconciliation = _reconcile_rooms_and_metadata(wh, registry=registry)
+        if ingested_session_keys:
+            sk_ph = ','.join('?' for _ in ingested_session_keys)
+            affected_rooms = {
+                str(r[0])
+                for r in wh.execute(
+                    f'SELECT DISTINCT room_id FROM dim_sessions WHERE session_key IN ({sk_ph})',
+                    ingested_session_keys,
+                ).fetchall()
+            }
+            _recompute_rooms_allows_ext_medal(wh, affected_rooms)
 
         any_growth = any(r['touched_users'] > 0 or r['touched_faces'] > 0 for r in source_reports)
         presence_stale = wh.execute(
