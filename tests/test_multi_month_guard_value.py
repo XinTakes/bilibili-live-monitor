@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import datetime
 
 import pytest
 
@@ -18,7 +19,7 @@ LATE = '2030-01-01T00:00:03+00:00'
 @pytest.mark.parametrize(('case', 'expected'), [
     ('repeated_broadcast', 1800), ('conflicting_orders', 198), ('single_month', 198),
     ('no_toast', 198), ('wrong_month_count', 198), ('other_room', 198),
-    ('late_toast', 198), ('two_purchases', 396), ('wrong_order', 198),
+    ('late_toast', 198), ('late_conflict', 1800), ('two_purchases', 396), ('wrong_order', 198),
 ])
 def test_guard_order_total_reaches_both_summaries(tmp_path, case, expected):
     path = tmp_path / 'capture.sqlite3'
@@ -41,10 +42,10 @@ def test_guard_order_total_reaches_both_summaries(tmp_path, case, expected):
                        ('1', 'gift', AT, json.dumps({'gift': {**gift, 'event_id': '98766'}, 'author': 'test'})))
         if case != 'no_toast':
             room = '2' if case == 'other_room' else '1'
-            for order in ('98765', '98766' if case == 'conflicting_orders' else '98765'):
+            for order in ('98765', '98766' if case in ('conflicting_orders', 'late_conflict') else '98765'):
                 toast['pay_info']['payflow_id'] = order
                 db.execute('INSERT INTO raw_events(room_id,received_utc,command,data) VALUES (?,?,?,?)',
-                           (room, LATE if case == 'late_toast' else AT,
+                           (room, LATE if case == 'late_toast' or (case == 'late_conflict' and order == '98766') else AT,
                             'USER_TOAST_MSG_V2', json.dumps({'data': toast})))
 
     source = read_source(path, '1', START)
@@ -65,4 +66,7 @@ def test_guard_order_total_reaches_both_summaries(tmp_path, case, expected):
     (session / 'workflow.json').write_text('{"stage":"live"}')
     (session / 'public/snapshot.json').write_text(json.dumps({'session_start': START, 'updated_at': AT,
                                                            'session_summary': {}}))
-    assert archive_data(root, path, '1', '主播')['sessions'][0]['summary']['gift_amount_yuan'] == expected
+    archive = archive_data(root, path, '1', '主播', now=datetime.fromisoformat(AT))
+    assert archive['sessions'][0]['summary']['gift_amount_yuan'] == expected
+    assert archive['days'][0]['gift_amount_yuan'] == expected
+    assert archive['periods'][0]['gift_amount_yuan'] == expected

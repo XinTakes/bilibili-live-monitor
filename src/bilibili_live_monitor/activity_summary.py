@@ -100,7 +100,7 @@ def unique_gift_items(items):
         yield kind, at, data
 
 
-def gift_observations(source, *, platform_uid=False, event_time_only=False, deduplicate=True, guard_window=None):
+def gift_observations(source, *, platform_uid=False, event_time_only=False, deduplicate=True):
     gifts = []
     items = unique_gift_items(source['items']) if deduplicate else source['items']
     for _, at, data in items:
@@ -121,11 +121,7 @@ def gift_observations(source, *, platform_uid=False, event_time_only=False, dedu
                 observed_at = epoch(event_at) if event_at and gift.get('time_source') != 'received' else None
             except (ValueError, TypeError, AttributeError):
                 observed_at = None
-        receipt = gift.get('guard_order_received_ts')
-        amount = (nonnegative_integer(gift.get('guard_price_gold'))
-                  if guard_window and receipt is not None and not guard_window[0] <= receipt <= guard_window[1]
-                  else gift_amount(gift))
-        gifts.append((observed_at, count, amount, uid, str(data.get('author') or '')[:200]))
+        gifts.append((observed_at, count, gift_amount(gift), uid, str(data.get('author') or '')[:200]))
     return gifts
 
 

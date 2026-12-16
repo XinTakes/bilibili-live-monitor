@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .activity_summary import gift_observations, nonnegative_integer, unique_gift_items
 from .gift_value import value_fields
-from .session_source import read_source
+from .session_source import enrich_guard_orders, guard_toast_index, guard_toasts_between, read_source
 from .song_followers import merged_windows
 from .time_utils import epoch, iso
 
@@ -319,7 +319,18 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
             )['items']
         except (OSError, sqlite3.Error, ValueError, TypeError):
             warnings += 1
-    for stamp, count, amount, uid, _ in gift_observations({'items': gift_items_only}, platform_uid=True, deduplicate=False):
+    scopes = gift_scope_windows(sessions, windows, sources)
+    scope_ends = [end for _, end in scopes]
+    buckets = [[] for _ in scopes]
+    for row in gift_items_only:
+        stamp = epoch(row[1])
+        index = bisect_left(scope_ends, stamp)
+        if index < len(scopes) and scopes[index][0] <= stamp:
+            buckets[index].append(row)
+    toasts = guard_toast_index(source['raw'])
+    valued = [row for (lower, upper), bucket in zip(scopes, buckets, strict=True)
+              for row in enrich_guard_orders(guard_toasts_between(toasts, lower, upper), bucket)]
+    for stamp, count, amount, uid, _ in gift_observations({'items': valued}, platform_uid=True, deduplicate=False):
         date = _shanghai_date(stamp)
         if observed(stamp) and date in days:
             day = days[date]
