@@ -304,7 +304,23 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
         if kind == 'gift':
             gift_items_only.append((kind, at, item))
 
-    gift_items_only = list(unique_gift_items(gift_items_only))
+    # Value against each owning session's full window before deduplicating the rollup.
+    # Earlier sessions own an event in an overlap; synthetic history covers the rest.
+    toasts = guard_toast_index(source['raw'])
+    ordered_gifts = sorted(enumerate(gift_items_only), key=lambda pair: epoch(pair[1][1]))
+    gift_stamps = [epoch(row[1]) for _, row in ordered_gifts]
+    valued = {}
+    full_sessions = sorted((epoch(row['start']), epoch(row['end']), row['key']) for row in sessions)
+    fallback = [(lower, upper, '') for lower, upper in gift_scope_windows(sessions, windows, sources)]
+    for lower, upper, _ in full_sessions + fallback:
+        left, right = bisect_left(gift_stamps, lower), bisect_right(gift_stamps, upper)
+        window = ordered_gifts[left:right]
+        if not window or all(index in valued for index, _ in window):
+            continue
+        items = enrich_guard_orders(guard_toasts_between(toasts, lower, upper), [row for _, row in window])
+        for (index, _), row in zip(window, items, strict=True):
+            valued.setdefault(index, row)
+    gift_items_only = list(unique_gift_items(valued[index] for index in sorted(valued)))
     share_amounts = {}
     unassigned_dates = set()
     if share_label and warehouse_database and any(item.get('identity_status') == 'unresolved'
@@ -319,18 +335,7 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
             )['items']
         except (OSError, sqlite3.Error, ValueError, TypeError):
             warnings += 1
-    scopes = gift_scope_windows(sessions, windows, sources)
-    scope_ends = [end for _, end in scopes]
-    buckets = [[] for _ in scopes]
-    for row in gift_items_only:
-        stamp = epoch(row[1])
-        index = bisect_left(scope_ends, stamp)
-        if index < len(scopes) and scopes[index][0] <= stamp:
-            buckets[index].append(row)
-    toasts = guard_toast_index(source['raw'])
-    valued = [row for (lower, upper), bucket in zip(scopes, buckets, strict=True)
-              for row in enrich_guard_orders(guard_toasts_between(toasts, lower, upper), bucket)]
-    for stamp, count, amount, uid, _ in gift_observations({'items': valued}, platform_uid=True, deduplicate=False):
+    for stamp, count, amount, uid, _ in gift_observations({'items': gift_items_only}, platform_uid=True, deduplicate=False):
         date = _shanghai_date(stamp)
         if observed(stamp) and date in days:
             day = days[date]

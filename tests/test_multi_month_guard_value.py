@@ -14,12 +14,14 @@ from bilibili_live_monitor.warehouse_backfill import _pack_evidence, _unpack_evi
 START = '2030-01-01T00:00:00+00:00'
 AT = '2030-01-01T00:00:01+00:00'
 LATE = '2030-01-01T00:00:03+00:00'
+END = '2030-01-01T00:00:05+00:00'
 
 
 @pytest.mark.parametrize(('case', 'expected'), [
     ('repeated_broadcast', 1800), ('conflicting_orders', 198), ('single_month', 198),
     ('no_toast', 198), ('wrong_month_count', 198), ('other_room', 198),
     ('late_toast', 198), ('late_conflict', 1800), ('two_purchases', 396), ('wrong_order', 198),
+    ('overlapping_sessions', 1800),
 ])
 def test_guard_order_total_reaches_both_summaries(tmp_path, case, expected):
     path = tmp_path / 'capture.sqlite3'
@@ -45,11 +47,13 @@ def test_guard_order_total_reaches_both_summaries(tmp_path, case, expected):
             for order in ('98765', '98766' if case in ('conflicting_orders', 'late_conflict') else '98765'):
                 toast['pay_info']['payflow_id'] = order
                 db.execute('INSERT INTO raw_events(room_id,received_utc,command,data) VALUES (?,?,?,?)',
-                           (room, LATE if case == 'late_toast' or (case == 'late_conflict' and order == '98766') else AT,
+                           (room, LATE if case in ('late_toast', 'overlapping_sessions')
+                            or (case == 'late_conflict' and order == '98766') else AT,
                             'USER_TOAST_MSG_V2', json.dumps({'data': toast})))
 
     source = read_source(path, '1', START)
-    cutoff = epoch(AT)
+    end = END if case == 'overlapping_sessions' else AT
+    cutoff = epoch(end)
     row, = summarize_gifters(scope_source(source, START, cutoff))
     assert (row['gift_count'], row['value_yuan']) == (months * (2 if case == 'two_purchases' else 1), expected)
     assert aggregate_metrics(source, epoch(START), cutoff)['amount'] == expected
@@ -64,9 +68,17 @@ def test_guard_order_total_reaches_both_summaries(tmp_path, case, expected):
     (session / 'public').mkdir(parents=True)
     (session / 'config.json').write_text(json.dumps({'room_id': '1', 'start_utc': START}))
     (session / 'workflow.json').write_text('{"stage":"live"}')
-    (session / 'public/snapshot.json').write_text(json.dumps({'session_start': START, 'updated_at': AT,
+    (session / 'public/snapshot.json').write_text(json.dumps({'session_start': START, 'updated_at': end,
                                                            'session_summary': {}}))
-    archive = archive_data(root, path, '1', '主播', now=datetime.fromisoformat(AT))
-    assert archive['sessions'][0]['summary']['gift_amount_yuan'] == expected
+    if case == 'overlapping_sessions':
+        overlap = root / ('b' * 24)
+        (overlap / 'public').mkdir(parents=True)
+        overlap_start = '2030-01-01T00:00:02+00:00'
+        (overlap / 'config.json').write_text(json.dumps({'room_id': '1', 'start_utc': overlap_start}))
+        (overlap / 'workflow.json').write_text('{"stage":"live"}')
+        (overlap / 'public/snapshot.json').write_text(json.dumps({'session_start': overlap_start,
+                                                                 'updated_at': END, 'session_summary': {}}))
+    archive = archive_data(root, path, '1', '主播', now=datetime.fromisoformat(end))
+    assert next(row for row in archive['sessions'] if row['key'] == session.name)['summary']['gift_amount_yuan'] == expected
     assert archive['days'][0]['gift_amount_yuan'] == expected
     assert archive['periods'][0]['gift_amount_yuan'] == expected
