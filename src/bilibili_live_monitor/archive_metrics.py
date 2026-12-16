@@ -3,6 +3,7 @@ import math
 from bisect import bisect_left, bisect_right
 
 from .activity_summary import gift_observations, nonnegative_integer
+from .session_source import enrich_guard_orders, guard_toast_index, guard_toasts_between
 from .time_utils import epoch
 
 
@@ -49,6 +50,7 @@ def prepare_archive_source(source):
         'item_epochs': item_epochs,
         'gift_entries': gift_entries,
         'gift_epochs': gift_epochs,
+        'guard_toasts': guard_toast_index(source.get('raw', ())),
         'segments': segments,
     }
 
@@ -94,6 +96,7 @@ def aggregate_prepared_metrics(prepared, lower, upper, excluded_uids=None):
     g_right = bisect_right(prepared['gift_epochs'], upper)
     selected_gifts = sorted(prepared['gift_entries'][g_left:g_right], key=lambda r: r[1])
     gift_items = [r[2] for r in selected_gifts]
+    gift_items = enrich_guard_orders(guard_toasts_between(prepared['guard_toasts'], lower, upper), gift_items)
     gifts = gift_observations({'items': gift_items}, platform_uid=True) if gift_items else []
 
     observed = (

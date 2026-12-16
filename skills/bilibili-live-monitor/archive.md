@@ -11,7 +11,7 @@ python -m bilibili_live_monitor archive inspect --sessions-root /PRIVATE/live_se
 python -m bilibili_live_monitor archive plan --sessions-root /PRIVATE/live_sessions --session SESSION_ID
 ```
 
-`inspect/plan` 只读已有 config、workflow、offline manifest 和文件元数据，不建目录、锁或缓存、不算媒体哈希、不启动转码。stdout 返回逐文件动作及原因。只有 `workflow.stage=completed` 的场次进入计划；支持清单中位于录制目录或本场 `offline/recovered/` 的素材。WAV、其他外部路径、缺失或改变的原片、未验收的同名输出不会自动处理。恢复副本归档不自动删除另存的损坏原件；没有离线清单的历史录像须先明确归属，不把目录里所有文件视为可清理。
+`inspect/plan` 只读已有 config、workflow、offline manifest 和文件元数据，不建目录、锁或缓存、不算媒体哈希、不启动转码。只有 `workflow.stage=completed` 的场次进入计划。对尚未归档、位于录制目录或本场 `offline/recovered/` 的清单素材，修好后可在归档未运行时同名替换；下一轮以该路径上的文件为准，不用改旧清单。WAV、外部路径、缺失文件及未验收的同名输出不会自动处理；已有归档也不会自动覆盖。归档不清理另存的损坏原件。
 
 ```bash
 # run 不带 --execute 仍只出计划；默认最多处理一份
@@ -26,13 +26,13 @@ python -m bilibili_live_monitor archive verify --sessions-root /PRIVATE/live_ses
 稳定且全程unknown的输入保留未知色彩/SAR声明与YUV数值语义。混合声明或需要归一像素比例的输入采用`sdr-reference-render-v1`：逐帧按已声明矩阵转换，未声明矩阵沿用swscale的BT.601默认解释，实际转换到BT.709矩阵、limited范围及方形显示像素。该默认值是可复核的参考渲染选择，不是对主播源色彩的事实推断；不使用未来声明倒填早段。原始声明epoch保存在`pre_normalization_source_info`，输出不把未知原色或传递函数认证为BT.709。回执`rendering`明确记录模式与默认解释，输出逐帧参数/范围必须匹配该参考。HDR、其他已知色彩、full-range及非方形已声明SAR仍保留，不仅删除校验或强行套标签。
 
 音轨copy并显式保留开头非关键AAC包。正起点且原本没有裁剪的AAC使用保留edit-list的分片MP4时间轴，避免普通MP4尾部误裁；其他输入沿用普通MP4。两种都是单一`.mp4`和既有读取接口，必须通过相同样本/裁剪/PTS验收。不会通过关闭edit-list平移音轨或重编码AAC绕过失败。
-转码前用原片大小、时长及目标总码率估计收益，预计节省不足5%时直接保留原片，不进行全帧扫描或编码；这只是保守预判，实际成品没有变小也保留原片。已确认源解码损坏、超限时间戳或不支持规格输出 warning 并跳过。跳过记录为原片旁的 `NAME.mkv.archive-skip.json`，绑定来源大小/mtime和配方版本；来源或配方改变时重新检查，不冒充成功归档凭证、不授权清理原片。输出验收失败、磁盘/权限/编码器等运行故障仍保持 failed。
+转码前用原片大小、时长及目标总码率估计收益，预计节省不足5%时直接保留原片，不进行全帧扫描或编码；这只是保守预判，实际成品没有变小也保留原片。已确认源解码损坏、超限时间戳或不支持规格输出 warning 并跳过。跳过记录为原片旁的 `NAME.mkv.archive-skip.json`，绑定本轮文件身份和配方版本；替换文件或配方改变时重新检查，不授权清理原片。输出验收失败、磁盘/权限/编码器等运行故障仍保持 failed。
 
 原录制流偶有重复视频时间戳。编码用微秒时间基准，将不递增时间戳推进到前帧后一微秒；事先遍历全部解码帧，只允许任一帧累计修正不超过1毫秒，超限保留原片，不把大幅时间倒退悄悄抹平。不通过固定帧率同步丢帧或插帧。容器猜测的平均帧率可能变化，验收仍要求实际解码帧数相同、时长误差不超过0.25秒。
 
 新归档逐帧时间戳误差不超过2微秒；AAC包数与包内容摘要必须一致，音频PTS与有效展示跨度误差不超过1毫秒。MKV的AAC名义时长可能与相邻包PTS重叠，比较时按两者较短的有效跨度，不能以容器时长字段不同误判丢包。验收证据以压缩时间轴保存，cleanup时复用同一证据重验，失败不清理原片。
 
-原片 `recordings/ROOM/NAME.mkv` 对应 `recordings/ROOM/archive/NAME.mkv.mp4` 和同名 `.json` 完成记录。记录保存路径、大小、mtime、参数、验收证据及原有清单字段，核对原SHA但不改旧清单。一个sessions-root使用一把归档写锁；其FFmpeg子进程继承锁，父进程退出后不会因锁提前释放而启动第二个编码器。使用同一sessions-root执行历史回填和周期任务。
+原片 `recordings/ROOM/NAME.mkv` 对应 `recordings/ROOM/archive/NAME.mkv.mp4` 和同名 `.json` 完成记录。记录将旧清单关联与本轮输入分开保存：用旧清单字段定位历史读取，用实际输入的大小、mtime 和 inode 验证本轮归档与回收期间没有换片。确认源 AAC 损坏时保留原片，记录可复用告警；换片后重新检查。一个 sessions-root 使用一把归档写锁，FFmpeg 子进程继承锁；历史回填和周期任务使用同一把锁。
 
 ## 原片退役与实际释放空间
 

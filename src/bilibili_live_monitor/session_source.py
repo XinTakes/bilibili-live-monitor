@@ -3,14 +3,17 @@ import json
 import sqlite3
 from pathlib import Path
 
+from .gift_value import gift_text, integer
 from .time_utils import epoch
 
 
 def scope_source(source: dict, start: str, end: float) -> dict:
     lower = epoch(start)
+    raw = [row for row in source['raw'] if lower <= epoch(row[0]) <= end]
+    items = [row for row in source['items'] if lower <= epoch(row[1]) <= end]
     return {
-        'raw': [row for row in source['raw'] if lower <= epoch(row[0]) <= end],
-        'items': [row for row in source['items'] if lower <= epoch(row[1]) <= end],
+        'raw': raw,
+        'items': enrich_guard_orders(raw, items),
         'segments': [s for s in source['segments']
                      if lower <= epoch(s['start_utc']) <= epoch(s['end_utc']) <= end],
     }
@@ -20,6 +23,80 @@ def _in_clause(values: tuple[str, ...]) -> str:
     if not values:
         raise ValueError('过滤集合不能为空')
     return ','.join('?' for _ in values)
+
+
+def _multi_month_guard_totals(raw):
+    """同房间、同一平台时间、同用户及档位和月数；冲突或无凭据则保留原口径。"""
+    orders = {}
+    for _, command, packet in raw:
+        if command != 'USER_TOAST_MSG_V2' or not isinstance(packet, dict):
+            continue
+        data = packet.get('data')
+        if not isinstance(data, dict):
+            continue
+        sender, guard, pay = (data.get(k) for k in ('sender_uinfo', 'guard_info', 'pay_info'))
+        if not all(isinstance(part, dict) for part in (sender, guard, pay)):
+            continue
+        uid, stamp, level, months = map(integer, (sender.get('uid'), guard.get('start_time'),
+                                                  guard.get('guard_level'), pay.get('num')))
+        total, order = integer(pay.get('price')), pay.get('payflow_id')
+        if (uid and stamp and level in (1, 2, 3) and months and months > 1
+                and pay.get('unit') == '月' and integer(guard.get('op_type')) == 2
+                and total and isinstance(order, str) and order.isdecimal() and order.strip('0')):
+            orders.setdefault((str(uid), stamp, level, months), set()).add((order, total))
+    # 同一订单只有一个身份/时间绑定；重复广播允许，冲突不猜。
+    by_order = {}
+    for key, candidates in orders.items():
+        for order, _ in candidates:
+            by_order.setdefault(order, set()).add(key)
+    return {key: (order, total) for key, candidates in orders.items() if len(candidates) == 1
+            for order, total in candidates if len(by_order[order]) == 1}
+
+
+def _guard_key(gift):
+    if gift.get('event_type') != 'GUARD_BUY' or gift.get('time_source') != 'event':
+        return None
+    try:
+        stamp = epoch(gift.get('event_at_utc'))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return (str(gift.get('sender_uid')), stamp, integer(gift.get('guard_level')), integer(gift.get('num')))
+
+
+def enrich_guard_orders(raw, items):
+    guard_totals = _multi_month_guard_totals(raw)
+    buyers = {}
+    for kind, _, item in items:
+        if guard_totals and kind == 'gift' and isinstance(item.get('gift'), dict):
+            key = _guard_key(item['gift'])
+            if key in guard_totals:
+                buyers[key] = buyers.get(key, 0) + 1
+    enriched = []
+    for kind, at, item in items:
+        if kind == 'gift' and isinstance(item.get('gift'), dict) and item['gift'].get('event_type') == 'GUARD_BUY':
+            gift = dict(item['gift'])
+            gift.pop('guard_order_total_milli', None)
+            key = _guard_key(gift) if guard_totals else None
+            if buyers.get(key) == 1:
+                order, total = guard_totals[key]
+                if not gift.get('event_id') or str(gift['event_id']) == order:
+                    gift['guard_order_total_milli'] = total
+            original = item.get('_original_gift_text', item.get('text', ''))
+            item = {**item, 'gift': gift, 'text': gift_text(gift, original), '_original_gift_text': original}
+        enriched.append((kind, at, item))
+    return enriched
+
+
+def guard_toast_index(raw):
+    rows = sorted((epoch(at), index, (at, cmd, data)) for index, (at, cmd, data) in enumerate(raw)
+                  if cmd == 'USER_TOAST_MSG_V2' and data)
+    return [row[0] for row in rows], [row[2] for row in rows]
+
+
+def guard_toasts_between(index, lower, upper):
+    from bisect import bisect_left, bisect_right
+    stamps, rows = index
+    return rows[bisect_left(stamps, lower):bisect_right(stamps, upper)]
 
 
 def read_source(
@@ -90,8 +167,7 @@ def read_source(
         segments = [json.loads(data) for data, in db.execute(
             "SELECT data FROM segments WHERE room_id=? AND json_extract(data,'$.start_utc')>=? "
             "AND json_extract(data,'$.start_utc')<? ORDER BY seq", (room_id, start, end))] if 'segments' in tables else []
-    from .gift_value import gift_text
     for kind, _, item in items:
         if kind == 'gift' and isinstance(item.get('gift'), dict):
             item['text'] = gift_text(item['gift'], item.get('text', ''))
-    return {'raw': raw, 'items': items, 'segments': segments}
+    return {'raw': raw, 'items': enrich_guard_orders(raw, items), 'segments': segments}

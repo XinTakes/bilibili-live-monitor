@@ -51,7 +51,7 @@ def volume_device(volume, uuid):
 
 def cold_status(item, ledger, volume=None, device=None):
     """Recognize a receipt only for the same source identity and compatible inventory."""
-    if item.get('reason') in {'referenced_by_unfinished_session', 'conflicting_source_identity'}:
+    if item.get('reason') in {'referenced_by_unfinished_session', 'conflicting_source_identity', 'symlink_source'}:
         return
     source = item['source']
     entry = ledger['files'].get(source)
@@ -127,8 +127,8 @@ def candidate(item, cutoff):
         return 'archive', archived_input(item['legacy_row'])
     if (item['action'] == 'skip' and source.is_file() and not archive_path(source).exists()
             and item.get('reason') not in {'referenced_by_unfinished_session', 'conflicting_source_identity',
-                                           'external_media', 'changed_original', 'unverified_output_exists'}
-            and file_stat(source) == item['source_stat']):
+                                           'external_media', 'symlink_source', 'unverified_output_exists'}
+             and file_stat(source) == {key: item['legacy_row'][key] for key in ('size', 'mtime_ns')}):
         return 'original', source
 
 
@@ -190,7 +190,8 @@ def main():
         count, byte_count = 0, 0
         cutoff = time.time() - 7 * 86400
         for item in plan(roots):
-            if not any(Path(w).parent.name == args.session for w in item['workflows']):
+            if (item.get('reason') == 'symlink_source'
+                    or not any(Path(w).parent.name == args.session for w in item['workflows'])):
                 continue
             source = item['source']
             if args.action == 'offload':
@@ -202,6 +203,8 @@ def main():
                 if args.execute:
                     offload(item, selected, args.ledger, ledger, args.volume, device)
             else:
+                if Path(source).resolve() != Path(source):
+                    raise ValueError('refusing to restore through a symlink')
                 entry = ledger['files'].get(source)
                 if (not entry or entry['source_stat'] != item['source_stat']
                         or entry['source_sha256'] != item['legacy_row'].get('sha256')):

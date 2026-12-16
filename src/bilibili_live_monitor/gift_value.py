@@ -31,7 +31,8 @@ def gift_value(gift):
         price = integer(gift.get('price_yuan'))
         return price * 1000 if price is not None else integer(gift.get('total_coin'))
     if gift.get('event_type') == 'GUARD_BUY':
-        return integer(gift.get('guard_price_gold'))
+        order_total = integer(gift.get('guard_order_total_milli'))
+        return order_total if order_total is not None else integer(gift.get('guard_price_gold'))
     if gift.get('coin_type') == 'silver':
         return 0
     if gift.get('coin_type') != 'gold':
@@ -45,6 +46,9 @@ def gift_value(gift):
 
 def gift_text(gift, original=''):
     """根据结构化字段渲染，历史存储的错误金额文案不进入页面。"""
+    if gift.get('event_type') == 'GUARD_BUY' and 'guard_order_total_milli' in gift:
+        return (f"续费 {gift.get('gift_name') or '大航海'} {gift['num']} 个月"
+                f" · 订单金额 ¥{gift['guard_order_total_milli'] / 1000:,.2f}")
     if gift.get('event_type') not in ('SEND_GIFT', 'SEND_GIFT_V2'):
         return original
     name, count = gift.get('gift_name'), integer(gift.get('num'))

@@ -657,8 +657,9 @@ def _pack_evidence(source, start, cutoff):
         return [list(clues['by_tid_batch'].items()), [g for g in clues['all_gifts'] if not g.get('tid')]]
 
     dan_by_key, dan_by_text = _danmaku_evidence(source)
+    scoped = scope_source(source, start, cutoff)
     return [source['items'], gift(source['raw']), [dan_by_key, list(dan_by_text.items())],
-            gift(scope_source(source, start, cutoff)['raw'])]
+            gift(scoped['raw']), [row for row in scoped['raw'] if row[1] == 'USER_TOAST_MSG_V2']]
 
 
 def _unpack_evidence(packed):
@@ -666,9 +667,9 @@ def _unpack_evidence(packed):
         keys, fallback = rows
         return {'by_tid_batch': {tuple(k): v for k, v in keys}, 'all_gifts': fallback}
 
-    items, full_gift, dan, scoped_gift = packed
+    items, full_gift, dan, scoped_gift, guard_toasts = packed
     by_key, by_text = dan
-    return ({'items': items, 'raw': [], 'segments': []}, gift(full_gift),
+    return ({'items': items, 'raw': guard_toasts, 'segments': []}, gift(full_gift),
             (by_key, {tuple(k): v for k, v in by_text}), gift(scoped_gift))
 
 
@@ -814,6 +815,13 @@ def _process_single_session(
         actual_count = sum(row['gift_count'] for row in locked_gift_summary)
         if expected_count is not None and actual_count != expected_count:
             raise ValueError(f'回填后礼物件数不守恒：期望 {expected_count}，实际 {actual_count}')
+        # 旧页若需改金额，应重建整场快照；身份回填不能只改明细、留下旧曲线和总额。
+        if any(item.get('gift', {}).get('guard_order_total_milli') is not None
+               for _, _, item in source['items']):
+            previous = locked_snapshot.get('gift_summary', [])
+            if round(sum(row.get('value_yuan', 0) for row in previous), 3) != round(
+                    sum(row.get('value_yuan', 0) for row in locked_gift_summary), 3):
+                return {'status': 'skipped_accounting_mismatch', 'recomputed': True}
 
         def remember(expected_files):
             if freshness:

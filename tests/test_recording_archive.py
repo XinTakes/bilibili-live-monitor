@@ -47,9 +47,10 @@ def args(root, action='plan', **kwargs):
                               execute=False, permanent=False, **kwargs)
 
 
-def test_frame_probe_retains_aac_decode_corruption(monkeypatch, tmp_path):
+@pytest.mark.parametrize('message', [b'Input buffer exhausted before END element found', b'invalid band type'])
+def test_frame_probe_retains_aac_decode_corruption(monkeypatch, tmp_path, message):
     monkeypatch.setattr(archive, 'command', lambda *_: SimpleNamespace(
-        stderr=b'[aac @ 0x01] Input buffer exhausted before END element found\n', stdout=b'{}'))
+        stderr=b'[aac @ 0x01] ' + message + b'\n', stdout=b'{}'))
     with pytest.raises(archive.ArchiveSkip) as skipped:
         archive.probe(tmp_path / 'input.mkv', frames=True)
     assert skipped.value.reason == 'source_decode_error'
@@ -95,14 +96,52 @@ def test_preview_is_read_only(tmp_path, monkeypatch, action):
     assert snapshot(tmp_path) == before
 
 
-def test_live_and_changed_and_missing_are_not_encoded(tmp_path):
+def test_completed_source_can_be_replaced_and_archived(tmp_path):
     root, source, _ = fixture(tmp_path, stage='live')
     assert archive.inventory(root) == []
     (root / 'one/workflow.json').write_text('{"stage":"completed"}')
     source.write_bytes(b'changed')
-    assert archive.inventory(root)[0]['reason'] == 'changed_original'
+    item = archive_daily.plan([root])[0]
+    assert item['action'] == 'encode'
+    assert item['source_stat'] == media.file_stat(source)
+    assert item['legacy_row']['size'] != item['source_stat']['size']
+    target = accepted(source, item['legacy_row'])
+    assert media.archived_input(item['legacy_row']) == target
+    assert archive.inventory(root)[0]['action'] == 'archived'
+    receipt_path = media.receipt_path(source)
+    saved = json.loads(receipt_path.read_text())
+    saved['input_sha256'] = archive.source_digest(source)
+    receipt_path.write_text(json.dumps(saved))
     source.unlink()
-    assert archive.inventory(root)[0]['reason'] == 'missing_original'
+    offline_asr._verify_identity({**item['legacy_row'], **saved['source_stat'], 'sha256': saved['input_sha256']})
+    offline_asr._verify_identity(item['legacy_row'])
+    assert archive.inventory(root)[0]['action'] == 'archived'
+    assert archive.inventory(root)[0]['source_stat']['size'] == item['legacy_row']['size']
+
+
+def test_replacement_invalidates_skip_even_with_preserved_mtime(tmp_path, monkeypatch):
+    root, source, _ = fixture(tmp_path)
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    item = archive.inventory(root)[0]
+    archive.retain_original(item, archive.ArchiveSkip('source_decode_error', 'bad AAC', warning=True))
+    assert archive.inventory(root)[0]['action'] == 'skip'
+    replacement = source.with_suffix('.repaired')
+    replacement.write_bytes(b'repaired video')
+    stamp = source.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    replacement.replace(source)
+    assert archive.inventory(root)[0]['action'] == 'encode'
+    with pytest.raises(ValueError, match='原片改变'):
+        archive.check_source(item)
+
+
+def test_archive_does_not_follow_symlink_to_another_recording(tmp_path):
+    root, source, _ = fixture(tmp_path)
+    other = source.with_name('other.mkv')
+    source.rename(other)
+    source.symlink_to(other)
+    item = archive_daily.plan([root])[0]
+    assert (item['action'], item['reason']) == ('skip', 'symlink_source')
 
 
 def test_archive_fallback_preserves_original_identity_and_scan(tmp_path, monkeypatch):
@@ -148,6 +187,68 @@ def test_cleanup_rechecks_before_deleting(tmp_path, monkeypatch):
     assert result['status'] == 'deleted'
     assert not source.exists()
     assert media.resolve_media(source).is_file()
+
+
+def test_cleanup_does_not_trash_replacement_during_validation(tmp_path, monkeypatch):
+    root, source, row = fixture(tmp_path)
+    accepted(source, row)
+    item = archive.inventory(root)[0]
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+
+    def replace_during_verify(*_):
+        replacement = source.with_suffix('.repaired')
+        replacement.write_bytes(b'repaired video')
+        stamp = source.stat().st_mtime_ns
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(source)
+
+    monkeypatch.setattr(archive, 'verify_output', replace_during_verify)
+    monkeypatch.setattr(archive, 'command', lambda *_: pytest.fail('trashed a replacement'))
+    with pytest.raises(ValueError, match='原片改变'):
+        archive.cleanup(item)
+    assert source.read_bytes() == b'repaired video'
+
+
+def test_cleanup_restores_replacement_if_it_lands_at_retirement(tmp_path, monkeypatch):
+    root, source, row = fixture(tmp_path)
+    accepted(source, row)
+    item = archive.inventory(root)[0]
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    monkeypatch.setattr(archive, 'verify_output', lambda *_: {})
+    rename = type(source).rename
+    replacement = source.with_suffix('.repaired')
+    replacement.write_bytes(b'repaired video')
+    stamp = source.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+
+    def replace_just_before_rename(path, target):
+        if path == source:
+            replacement.replace(source)
+        return rename(path, target)
+
+    monkeypatch.setattr(type(source), 'rename', replace_just_before_rename)
+    monkeypatch.setattr(archive, 'command', lambda *_: pytest.fail('trashed a replacement'))
+    with pytest.raises(ValueError, match='回收时改变'):
+        archive.cleanup(item)
+    assert source.read_bytes() == b'repaired video'
+
+
+def test_cleanup_rejects_in_place_rewrite_with_preserved_mtime(tmp_path, monkeypatch):
+    root, source, row = fixture(tmp_path)
+    accepted(source, row)
+    item = archive.inventory(root)[0]
+    receipt = media.receipt_path(source)
+    saved = json.loads(receipt.read_text())
+    saved.update(source_inode=item['source_inode'], input_sha256=row['sha256'])
+    receipt.write_text(json.dumps(saved))
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    monkeypatch.setattr(archive, 'verify_output', lambda *_: {})
+    monkeypatch.setattr(archive, 'command', lambda *_: pytest.fail('trashed a rewritten source'))
+    source.write_bytes(b'repaired video')
+    os.utime(source, ns=(row['mtime_ns'], row['mtime_ns']))
+    with pytest.raises(ValueError, match='原片指纹'):
+        archive.cleanup(item)
+    assert source.read_bytes() == b'repaired video'
 
 
 def test_lock_survives_another_open_handle(tmp_path):

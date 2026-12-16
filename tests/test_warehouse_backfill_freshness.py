@@ -101,6 +101,16 @@ def test_repeatable_dry_run_and_exact_invalidation(archive, monkeypatch):
     assert run()['progress']['recomputed'] == 1
 
 
+def test_upgrade_recomputes_old_accounting_receipt(archive, monkeypatch):
+    _, _, _, _, run = archive
+    assert freshness.POLICY_VERSION > 1
+    with monkeypatch.context() as m:
+        m.setattr(freshness, 'POLICY_VERSION', 1)
+        run(execute=True)
+        assert run()['counts']['fresh'] == 1
+    assert run()['progress']['recomputed'] == 1
+
+
 def test_failed_verify_and_corrupt_receipt_never_skip(archive, monkeypatch):
     _, _, page, cache, run = archive
     before = (page / 'public/snapshot.json').read_bytes()
