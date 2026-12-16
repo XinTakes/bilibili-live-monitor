@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .activity_summary import gift_observations, nonnegative_integer, unique_gift_items
 from .gift_value import value_fields
-from .session_source import read_source
+from .session_source import enrich_guard_orders, guard_toast_index, guard_toasts_between, read_source
 from .song_followers import merged_windows
 from .time_utils import epoch, iso
 
@@ -218,7 +218,7 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
     earliest = min([a for a, _ in windows] + [epoch(s['start']) for s in sessions])
     raw_cmds = _HISTORY_RAW_COMMANDS if history else _ARCHIVE_RAW_COMMANDS
     gift_cmds = (('SEND_GIFT', 'SEND_GIFT_V2', 'COMBO_SEND', 'GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2')
-                 if share_label and warehouse_database else ())
+                 if share_label and warehouse_database else ('USER_TOAST_MSG_V2',))
     item_kinds = ('gift', 'entry') if history else ('gift',)
     source = read_source(Path(database), room_id, iso(earliest),
                          raw_commands=raw_cmds, optional_raw_commands=gift_cmds, item_json_kinds=item_kinds)
@@ -304,7 +304,23 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
         if kind == 'gift':
             gift_items_only.append((kind, at, item))
 
-    gift_items_only = list(unique_gift_items(gift_items_only))
+    # Value against each owning session's full window before deduplicating the rollup.
+    # Earlier sessions own an event in an overlap; synthetic history covers the rest.
+    toasts = guard_toast_index(source['raw'])
+    ordered_gifts = sorted(enumerate(gift_items_only), key=lambda pair: epoch(pair[1][1]))
+    gift_stamps = [epoch(row[1]) for _, row in ordered_gifts]
+    valued = {}
+    full_sessions = sorted((epoch(row['start']), epoch(row['end']), row['key']) for row in sessions)
+    fallback = [(lower, upper, '') for lower, upper in gift_scope_windows(sessions, windows, sources)]
+    for lower, upper, _ in full_sessions + fallback:
+        left, right = bisect_left(gift_stamps, lower), bisect_right(gift_stamps, upper)
+        window = ordered_gifts[left:right]
+        if not window or all(index in valued for index, _ in window):
+            continue
+        items = enrich_guard_orders(guard_toasts_between(toasts, lower, upper), [row for _, row in window])
+        for (index, _), row in zip(window, items, strict=True):
+            valued.setdefault(index, row)
+    gift_items_only = list(unique_gift_items(valued[index] for index in sorted(valued)))
     share_amounts = {}
     unassigned_dates = set()
     if share_label and warehouse_database and any(item.get('identity_status') == 'unresolved'
