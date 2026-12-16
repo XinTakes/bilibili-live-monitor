@@ -3,6 +3,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from .gift_value import gift_text, integer
 from .time_utils import epoch
 
 
@@ -20,6 +21,34 @@ def _in_clause(values: tuple[str, ...]) -> str:
     if not values:
         raise ValueError('过滤集合不能为空')
     return ','.join('?' for _ in values)
+
+
+def _multi_month_guard_totals(raw):
+    """同房间、同一平台时间、同用户及档位和月数；冲突或无凭据则保留原口径。"""
+    orders = {}
+    for _, command, packet in raw:
+        if command != 'USER_TOAST_MSG_V2' or not isinstance(packet, dict):
+            continue
+        data = packet.get('data')
+        if not isinstance(data, dict):
+            continue
+        sender, guard, pay = (data.get(k) for k in ('sender_uinfo', 'guard_info', 'pay_info'))
+        if not all(isinstance(part, dict) for part in (sender, guard, pay)):
+            continue
+        uid, stamp, level, months = map(integer, (sender.get('uid'), guard.get('start_time'),
+                                                  guard.get('guard_level'), pay.get('num')))
+        total, order = integer(pay.get('price')), pay.get('payflow_id')
+        if (uid and stamp and level in (1, 2, 3) and months and months > 1
+                and pay.get('unit') == '月' and integer(guard.get('op_type')) == 2
+                and total and isinstance(order, str) and order.isdecimal() and order.strip('0')):
+            orders.setdefault((str(uid), stamp, level, months), set()).add((order, total))
+    # 同一订单只有一个身份/时间绑定；重复广播允许，冲突不猜。
+    by_order = {}
+    for key, candidates in orders.items():
+        for order, _ in candidates:
+            by_order.setdefault(order, set()).add(key)
+    return {key: total for key, candidates in orders.items() if len(candidates) == 1
+            for order, total in candidates if len(by_order[order]) == 1}
 
 
 def read_source(
@@ -90,8 +119,20 @@ def read_source(
         segments = [json.loads(data) for data, in db.execute(
             "SELECT data FROM segments WHERE room_id=? AND json_extract(data,'$.start_utc')>=? "
             "AND json_extract(data,'$.start_utc')<? ORDER BY seq", (room_id, start, end))] if 'segments' in tables else []
-    from .gift_value import gift_text
+    guard_totals = _multi_month_guard_totals(raw)
     for kind, _, item in items:
         if kind == 'gift' and isinstance(item.get('gift'), dict):
-            item['text'] = gift_text(item['gift'], item.get('text', ''))
+            gift = item['gift']
+            gift.pop('guard_order_total_milli', None)
+            if (guard_totals and gift.get('event_type') == 'GUARD_BUY'
+                    and gift.get('time_source') == 'event' and gift.get('event_at_utc')):
+                try:
+                    stamp = epoch(gift['event_at_utc'])
+                except (ValueError, TypeError):
+                    stamp = None
+                key = (str(gift.get('sender_uid')), stamp,
+                       integer(gift.get('guard_level')), integer(gift.get('num')))
+                if key in guard_totals:
+                    gift['guard_order_total_milli'] = guard_totals[key]
+            item['text'] = gift_text(gift, item.get('text', ''))
     return {'raw': raw, 'items': items, 'segments': segments}
