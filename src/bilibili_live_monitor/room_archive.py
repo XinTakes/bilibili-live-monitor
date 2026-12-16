@@ -218,7 +218,7 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
     earliest = min([a for a, _ in windows] + [epoch(s['start']) for s in sessions])
     raw_cmds = _HISTORY_RAW_COMMANDS if history else _ARCHIVE_RAW_COMMANDS
     gift_cmds = (('SEND_GIFT', 'SEND_GIFT_V2', 'COMBO_SEND', 'GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2')
-                 if share_label and warehouse_database else ())
+                 if share_label and warehouse_database else ('USER_TOAST_MSG_V2',))
     item_kinds = ('gift', 'entry') if history else ('gift',)
     source = read_source(Path(database), room_id, iso(earliest),
                          raw_commands=raw_cmds, optional_raw_commands=gift_cmds, item_json_kinds=item_kinds)

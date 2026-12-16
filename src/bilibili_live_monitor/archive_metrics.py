@@ -94,7 +94,7 @@ def aggregate_prepared_metrics(prepared, lower, upper, excluded_uids=None):
     g_right = bisect_right(prepared['gift_epochs'], upper)
     selected_gifts = sorted(prepared['gift_entries'][g_left:g_right], key=lambda r: r[1])
     gift_items = [r[2] for r in selected_gifts]
-    gifts = gift_observations({'items': gift_items}, platform_uid=True) if gift_items else []
+    gifts = gift_observations({'items': gift_items}, platform_uid=True, guard_window=(lower, upper)) if gift_items else []
 
     observed = (
         _has_point_in_closed_range(prepared['raw_epochs'], lower, upper)

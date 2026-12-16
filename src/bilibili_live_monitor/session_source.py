@@ -9,9 +9,11 @@ from .time_utils import epoch
 
 def scope_source(source: dict, start: str, end: float) -> dict:
     lower = epoch(start)
+    raw = [row for row in source['raw'] if lower <= epoch(row[0]) <= end]
+    items = [row for row in source['items'] if lower <= epoch(row[1]) <= end]
     return {
-        'raw': [row for row in source['raw'] if lower <= epoch(row[0]) <= end],
-        'items': [row for row in source['items'] if lower <= epoch(row[1]) <= end],
+        'raw': raw,
+        'items': _enrich_gifts(raw, items),
         'segments': [s for s in source['segments']
                      if lower <= epoch(s['start_utc']) <= epoch(s['end_utc']) <= end],
     }
@@ -26,7 +28,7 @@ def _in_clause(values: tuple[str, ...]) -> str:
 def _multi_month_guard_totals(raw):
     """同房间、同一平台时间、同用户及档位和月数；冲突或无凭据则保留原口径。"""
     orders = {}
-    for _, command, packet in raw:
+    for received, command, packet in raw:
         if command != 'USER_TOAST_MSG_V2' or not isinstance(packet, dict):
             continue
         data = packet.get('data')
@@ -41,14 +43,53 @@ def _multi_month_guard_totals(raw):
         if (uid and stamp and level in (1, 2, 3) and months and months > 1
                 and pay.get('unit') == '月' and integer(guard.get('op_type')) == 2
                 and total and isinstance(order, str) and order.isdecimal() and order.strip('0')):
-            orders.setdefault((str(uid), stamp, level, months), set()).add((order, total))
+            matches = orders.setdefault((str(uid), stamp, level, months), {})
+            receipt = epoch(received)
+            matches[order, total] = min(receipt, matches.get((order, total), receipt))
     # 同一订单只有一个身份/时间绑定；重复广播允许，冲突不猜。
     by_order = {}
     for key, candidates in orders.items():
         for order, _ in candidates:
             by_order.setdefault(order, set()).add(key)
-    return {key: total for key, candidates in orders.items() if len(candidates) == 1
-            for order, total in candidates if len(by_order[order]) == 1}
+    return {key: (order, total, receipt) for key, candidates in orders.items() if len(candidates) == 1
+            for (order, total), receipt in candidates.items() if len(by_order[order]) == 1}
+
+
+def _guard_key(gift):
+    if gift.get('event_type') != 'GUARD_BUY' or gift.get('time_source') != 'event':
+        return None
+    try:
+        stamp = epoch(gift.get('event_at_utc'))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return (str(gift.get('sender_uid')), stamp, integer(gift.get('guard_level')), integer(gift.get('num')))
+
+
+def _enrich_gifts(raw, items):
+    guard_totals = _multi_month_guard_totals(raw)
+    buyers = {}
+    for kind, _, item in items:
+        if guard_totals and kind == 'gift' and isinstance(item.get('gift'), dict):
+            key = _guard_key(item['gift'])
+            if key in guard_totals:
+                buyers[key] = buyers.get(key, 0) + 1
+    enriched = []
+    for kind, at, item in items:
+        if kind == 'gift' and isinstance(item.get('gift'), dict):
+            gift = dict(item['gift'])
+            gift.pop('guard_order_total_milli', None)
+            gift.pop('guard_order_received_ts', None)
+            key = _guard_key(gift) if guard_totals else None
+            if buyers.get(key) == 1:
+                order, total, receipt = guard_totals[key]
+                if not gift.get('event_id') or str(gift['event_id']) == order:
+                    gift.update(guard_order_total_milli=total, guard_order_received_ts=receipt)
+            original = item.get('_original_gift_text', item.get('text', ''))
+            item = {**item, 'gift': gift, 'text': gift_text(gift, original)}
+            if gift.get('event_type') == 'GUARD_BUY':
+                item['_original_gift_text'] = original
+        enriched.append((kind, at, item))
+    return enriched
 
 
 def read_source(
@@ -119,20 +160,4 @@ def read_source(
         segments = [json.loads(data) for data, in db.execute(
             "SELECT data FROM segments WHERE room_id=? AND json_extract(data,'$.start_utc')>=? "
             "AND json_extract(data,'$.start_utc')<? ORDER BY seq", (room_id, start, end))] if 'segments' in tables else []
-    guard_totals = _multi_month_guard_totals(raw)
-    for kind, _, item in items:
-        if kind == 'gift' and isinstance(item.get('gift'), dict):
-            gift = item['gift']
-            gift.pop('guard_order_total_milli', None)
-            if (guard_totals and gift.get('event_type') == 'GUARD_BUY'
-                    and gift.get('time_source') == 'event' and gift.get('event_at_utc')):
-                try:
-                    stamp = epoch(gift['event_at_utc'])
-                except (ValueError, TypeError):
-                    stamp = None
-                key = (str(gift.get('sender_uid')), stamp,
-                       integer(gift.get('guard_level')), integer(gift.get('num')))
-                if key in guard_totals:
-                    gift['guard_order_total_milli'] = guard_totals[key]
-            item['text'] = gift_text(gift, item.get('text', ''))
-    return {'raw': raw, 'items': items, 'segments': segments}
+    return {'raw': raw, 'items': _enrich_gifts(raw, items), 'segments': segments}

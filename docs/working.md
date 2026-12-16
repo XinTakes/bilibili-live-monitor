@@ -1126,6 +1126,8 @@
 - 在 `session_offline.py` 新增 `assign_wall_starts()` 并复用于 `session_backfill.py`：当同一录制组的已封口片段满足多段实时封口节奏校验（`>= 2` 段、`mtime <= cutoff + 60s`、相邻封口间隔 `>= duration - 15s`）且某段 `mtime_ns/1e9 - duration_sec` 领先累计游标超过 `15s` 时，按 `mtime - duration` 自动前推校准 `wall_start`，修正建连首帧等待（数分钟级）与推流中途卡顿累积导致的整场/后半场 ASR 时间轴前移。
 - 恢复重写的文件（`recovery_original_identity`）不参与校准；批量复制或超出 `cutoff + 60s` 的文件通过按时长比例兜底的封口间隔启发式校验自动回退原文件名前缀锚点（保留原始 `mtime_ns` 的归档副本仍可正常校准）；正常无卡顿场次（偏移 `<= 15s`）与单片段场次保持原样不变。
 - 在 `tests/test_offline_asr.py` 补充首帧延迟、中途卡顿、批量复制拒绝与正常/超界回退回归测试，并同步更新 `skills/bilibili-live-monitor/data-interpretation.md`。
-# 多月大航海金额核对
+
+## 多月大航海金额核对
 
 - 单场数据读取用可唯一配对的续费通知核对多月订单总额，统一进入曲线、每人汇总和归档金额。旧单月数据及无可靠配对的记录维持原口径，原始广播金额不改写。
+- 定时身份回填的缓存保留截止前续费证据；若旧快照的金额与重算结果不符，跳过身份回填，由整场快照重建统一修正曲线和汇总。
