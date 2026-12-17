@@ -4,6 +4,8 @@ import sqlite3
 from pathlib import Path
 
 from .gift_value import gift_text, integer
+from .interactive_gifts import COMMAND as INTERACTIVE_GIFT_COMMAND
+from .interactive_gifts import interactive_gift_rows
 from .time_utils import epoch
 
 
@@ -123,6 +125,7 @@ def read_source(
                 'ORDER BY id', (room_id, start, end))]
         else:
             # 顺着(room_id, received_utc)索引顺序扫描，再按id用Timsort恢复精确插入序，避免SQLite临时B-Tree排序。
+            optional_raw_commands = (*optional_raw_commands, INTERACTIVE_GIFT_COMMAND)
             decoded = (*raw_commands, *optional_raw_commands)
             placeholders = _in_clause(decoded)
             raw_rows = db.execute(
@@ -170,4 +173,6 @@ def read_source(
     for kind, _, item in items:
         if kind == 'gift' and isinstance(item.get('gift'), dict):
             item['text'] = gift_text(item['gift'], item.get('text', ''))
+    if not transcript_inputs_only and (item_json_kinds is None or 'gift' in item_json_kinds):
+        items.extend(interactive_gift_rows(raw, items, room_id))
     return {'raw': raw, 'items': enrich_guard_orders(raw, items), 'segments': segments}
