@@ -1131,3 +1131,6 @@
 
 - 单场数据读取用可唯一配对的续费通知核对多月订单总额，统一进入曲线、每人汇总和归档金额。旧单月数据及无可靠配对的记录维持原口径，原始广播金额不改写。
 - 定时身份回填的缓存保留截止前续费证据；若旧快照的金额与重算结果不符，跳过身份回填，由整场快照重建统一修正曲线和汇总。
+# Interactive gift accounting
+
+Session sources project confirmed single-item interactive payment effects into gift totals. The raw packet remains unchanged, matching ordinary orders take precedence, and cumulative or ambiguous display packets are not treated as purchases.
