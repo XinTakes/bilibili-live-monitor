@@ -49,7 +49,7 @@ def gift_text(gift, original=''):
     if gift.get('event_type') == 'GUARD_BUY' and 'guard_order_total_milli' in gift:
         return (f"续费 {gift.get('gift_name') or '大航海'} {gift['num']} 个月"
                 f" · 订单金额 ¥{gift['guard_order_total_milli'] / 1000:,.2f}")
-    if gift.get('event_type') not in ('SEND_GIFT', 'SEND_GIFT_V2'):
+    if gift.get('event_type') not in ('SEND_GIFT', 'SEND_GIFT_V2', 'REVENUE_DISPLAY_EFFECT'):
         return original
     name, count = gift.get('gift_name'), integer(gift.get('num'))
     if not name or not count:
