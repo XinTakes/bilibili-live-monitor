@@ -646,3 +646,20 @@ def test_room_alias_merge_marks_resolution_dirty_atomically(tmp_path: Path, monk
         assert _reference_presence_rows(wh) == wh.execute(
             'SELECT * FROM fact_session_presence ORDER BY session_key, actor_key'
         ).fetchall()
+
+
+def test_crc32_danmaku_update_uses_room_crc32_index(tmp_path: Path):
+    wh_path = tmp_path / 'wh_idx.sqlite3'
+    with open_warehouse(wh_path) as wh:
+        plan = wh.execute(
+            """
+            EXPLAIN QUERY PLAN
+            UPDATE fact_events
+            SET resolved_crc32_uid = ?, crc32_status = ?
+            WHERE room_id = ? AND clue_crc32 = ? AND session_key = ?
+              AND kind = 'danmaku' AND is_mystery = 0
+              AND raw_uid IS NULL AND clue_first_char IS ?
+            """,
+            (1, 'resolved', '100', 'abcd1234', 's1', '甲'),
+        ).fetchall()
+    assert any('idx_events_crc32' in str(row[3]) for row in plan), plan
