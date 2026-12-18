@@ -2001,7 +2001,7 @@ def _resolve_danmaku_crc32_and_presence(
                 room_known.setdefault(rid, set()).add(u_int)
         wh.execute('DROP TABLE IF EXISTS temp._tmp_unique_face_uid')
 
-    updates: list[tuple[int | None, str | None, str, str, str | None]] = []
+    updates: list[tuple[int | None, str | None, str, str, str, str | None]] = []
     need_full_crc_scan = force_full or delta is None or bool(delta.changed_crc32s) or bool(colliding_uids)
     groups: list[tuple[Any, ...]] = []
     if need_full_crc_scan:
@@ -2065,9 +2065,9 @@ def _resolve_danmaku_crc32_and_presence(
                     ambiguous_groups += 1
 
         if (new_uid if new_uid is not None else -1) != cur_uid or (new_status or '') != cur_status:
-            updates.append((new_uid, new_status, skey, crc, fchar))
+            updates.append((new_uid, new_status, rid, crc, skey, fchar))
 
-    crc_updated_sessions = {skey for _, _, skey, _, _ in updates}
+    crc_updated_sessions = {skey for _, _, _, _, skey, _ in updates}
     if updates:
         with wh:
             _mark_resolution_dirty(wh)
@@ -2075,8 +2075,9 @@ def _resolve_danmaku_crc32_and_presence(
                 """
                 UPDATE fact_events
                 SET resolved_crc32_uid = ?, crc32_status = ?
-                WHERE session_key = ? AND kind = 'danmaku' AND is_mystery = 0
-                  AND raw_uid IS NULL AND clue_crc32 = ? AND clue_first_char IS ?
+                WHERE room_id = ? AND clue_crc32 = ? AND session_key = ?
+                  AND kind = 'danmaku' AND is_mystery = 0
+                  AND raw_uid IS NULL AND clue_first_char IS ?
                 """,
                 updates,
             )
