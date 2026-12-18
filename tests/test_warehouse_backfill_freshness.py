@@ -306,3 +306,89 @@ def test_face_missing_and_ambiguous_transitions(tmp_path):
     receipt.remember(path, basis, maps, keys)
     assert receipt.matches(path, basis, ({123: '旁人'}, {}, {'other': 123}))
     assert not receipt.matches(path, basis, ({123: '旁人'}, {}, {'face': 123}))
+
+
+def _interactive_packet(order: str, *, uid: int = 9001, name: str = '互动观众', price: int = 99900) -> dict:
+    return {
+        'cmd': 'REVENUE_DISPLAY_EFFECT',
+        'data': {
+            'send_id': order,
+            'sender_uinfo': {'uid': uid, 'base': {'name': name, 'is_mystery': False}},
+            'revenue_display_effect': [{
+                'tid': f'interactive_pay:{order}',
+                'danmaku': {'gift_num': 1, 'combo_num': 1, 'total_num': 1},
+                'combo_bar': {
+                    'combo_id': order, 'is_blind_gift': 0, 'batch': 0, 'count': 1, 'gift_num': 1,
+                    'gift_id': 42, 'gift_name': '互动礼', 'price': price, 'total_coin': price,
+                    'real_single_price': price,
+                },
+            }],
+        },
+    }
+
+
+def test_interactive_gift_session_backfills_and_handles_corrupt_packet(tmp_path):
+    source, warehouse, root, cache = (tmp_path / name for name in ('source.db', 'wh.db', 'sessions', 'cache'))
+    cache.mkdir(mode=0o700)
+    _create_source_db(source)
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 20, _pb_gift_packet(
+            uid=0, uname='甲***', combo_seg=CLUE, price=1000, total_coin=1000, tid='ord1', timestamp=int(START + 20),
+        ))
+        _insert_timeline_gift(db, '123', START + 20, author='甲***', event_id='ord1', price=1000, total_coin=1000)
+        _insert_raw(db, '123', START + 30, _interactive_packet('88001', uid=9001, name='互动甲', price=99900))
+        # 仅含互动礼、无 timeline 礼物的场次也必须被 has_gift 发现并正常回填。
+        _insert_raw(db, '124', START + 40, _interactive_packet('88002', uid=9002, name='旧名乙', price=50000))
+    mixed = _create_completed_session(root, 'mixed', source, '123', START, START + 120)
+    only_interactive = _create_completed_session(root, 'only-interactive', source, '124', START, START + 120)
+    with sqlite3.connect(source) as db:
+        db.execute(
+            'INSERT INTO raw_events(room_id, session_id, received_utc, command, data) VALUES (?, ?, ?, ?, ?)',
+            ('123', 'sess1', iso(START + 35), 'REVENUE_DISPLAY_EFFECT', '{corrupt-json'),
+        )
+    sync_warehouse(warehouse, sources=[('test', source)], session_roots=[root])
+    _insert_identity(warehouse, 789, CLUE, '1234abcd', '解出甲')
+    _insert_identity(warehouse, 9002, 'a' * 32, '5678abcd', '新名乙')
+
+    def run(**kwargs):
+        return bf.backfill_local_pages(warehouse, [root], freshness_dir=cache, summary_only=True, **kwargs)
+
+    first = run(execute=True)
+    assert first['counts']['updated'] == 2
+    mixed_snap = json.loads((mixed / 'public/snapshot.json').read_text())
+    assert sum(row['gift_count'] for row in mixed_snap['gift_summary']) == 2
+    assert {row['name'] for row in mixed_snap['gift_summary']} == {'解出甲', '互动甲'}
+    only_snap = json.loads((only_interactive / 'public/snapshot.json').read_text())
+    assert only_snap['gift_summary'][0]['name'] == '新名乙'
+    assert only_snap['gift_summary'][0]['gift_count'] == 1
+    assert run()['counts']['fresh'] == 2
+
+
+def test_pre_interactive_snapshot_skips_accounting_mismatch_and_keeps_guard(archive):
+    source, warehouse, page, cache, run = archive
+    before = (page / 'public/snapshot.json').read_bytes()
+    # 模拟 PR 引入互动礼统计前生成的旧快照：快照未计入互动礼，但源库 raw_events 中存在该事件。
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 30, _interactive_packet('88003', uid=9003, name='互动丙', price=99900))
+    res = run(execute=True)
+    assert res['counts']['skipped_accounting_mismatch'] == 1
+    assert (page / 'public/snapshot.json').read_bytes() == before
+
+    # 若件数偏差无法由互动礼完全解释，必须继续抛错而非静默跳过。
+    snap = json.loads(before)
+    snap['session_summary']['gift_count'] = 99
+    (page / 'public/snapshot.json').write_text(json.dumps(snap, ensure_ascii=False))
+    with pytest.raises(ValueError, match='回填后礼物件数不守恒'):
+        run(execute=False)
+
+
+def test_interactive_gift_invalidates_old_receipt_without_bumping_policy(archive):
+    source, _warehouse, _page, _cache, run = archive
+    assert run(execute=True)['counts']['updated'] == 1
+    assert run()['counts']['fresh'] == 1
+    # 源库出现 REVENUE_DISPLAY_EFFECT 时，指纹自动变化并触发重算，无需全局作废无互动礼场次的收据。
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 30, _interactive_packet('88004', uid=9004, name='互动丁', price=99900))
+    res = run(execute=False)
+    assert res['counts']['fresh'] == 0
+    assert res['counts']['skipped_accounting_mismatch'] == 1
