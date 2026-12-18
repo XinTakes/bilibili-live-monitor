@@ -380,3 +380,15 @@ def test_pre_interactive_snapshot_skips_accounting_mismatch_and_keeps_guard(arch
     (page / 'public/snapshot.json').write_text(json.dumps(snap, ensure_ascii=False))
     with pytest.raises(ValueError, match='回填后礼物件数不守恒'):
         run(execute=False)
+
+
+def test_interactive_gift_invalidates_old_receipt_without_bumping_policy(archive):
+    source, _warehouse, _page, _cache, run = archive
+    assert run(execute=True)['counts']['updated'] == 1
+    assert run()['counts']['fresh'] == 1
+    # 源库出现 REVENUE_DISPLAY_EFFECT 时，指纹自动变化并触发重算，无需全局作废无互动礼场次的收据。
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 30, _interactive_packet('88004', uid=9004, name='互动丁', price=99900))
+    res = run(execute=False)
+    assert res['counts']['fresh'] == 0
+    assert res['counts']['skipped_accounting_mismatch'] == 1
