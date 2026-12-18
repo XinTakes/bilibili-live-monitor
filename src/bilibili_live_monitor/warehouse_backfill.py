@@ -114,13 +114,15 @@ def _blind_box_assignments(wh, db, config, cutoff, *, prefilter=False):
     # 没有推断候选时不展开需要全局头像聚合的视图。
     if prefilter and not wh.execute('''
         SELECT 1 FROM fact_events JOIN dim_sessions USING(session_key)
-        WHERE session_key=? AND source_db_path=? AND inference_method='blind_box_rank_window'
+        WHERE session_key=? AND source_db_path=?
+          AND inference_method IN ('blind_box_rank_window', 'blind_box_rank_medal')
           AND inferred_uid IS NOT NULL LIMIT 1
     ''', scope).fetchone():
         return {}
     rows = wh.execute('''
         SELECT source_ref, resolved_uid, start_ts, cutoff_ts FROM v_resolved_events JOIN dim_sessions USING(session_key)
-        WHERE session_key=? AND source_db_path=? AND resolution_basis='blind_box_rank_window'
+        WHERE session_key=? AND source_db_path=?
+          AND resolution_basis IN ('blind_box_rank_window', 'blind_box_rank_medal')
     ''', scope).fetchall()
     if not rows:
         return {}
