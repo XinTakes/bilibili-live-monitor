@@ -6,8 +6,11 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import time
+from collections import deque
 from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,6 +51,11 @@ CREATE TABLE IF NOT EXISTS meta_source_cursors (
     last_timeline_id       INTEGER NOT NULL DEFAULT 0,
     extractor_version      INTEGER NOT NULL DEFAULT 1,
     updated_at_utc         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta_sync_state (
+    key                    TEXT PRIMARY KEY,
+    value                  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS dim_rooms (
@@ -709,6 +717,61 @@ def load_room_registries(paths: Iterable[Path] | None) -> _RoomRegistry:
     return registry
 
 
+class _DictionaryDelta:
+    """记录本次同步期间真正发生变化的字典键，用于精确界定受影响的脏场次。"""
+
+    __slots__ = ('new_md5s', 'touched_faces', 'changed_crc32s', 'changed_fchar_uids')
+
+    def __init__(self) -> None:
+        self.new_md5s: set[str] = set()
+        self.touched_faces: set[str] = set()
+        self.changed_crc32s: set[str] = set()
+        self.changed_fchar_uids: set[int] = set()
+
+
+def _chunked(items: Iterable[Any], size: int = 500) -> Iterable[list[Any]]:
+    buf: list[Any] = []
+    for item in items:
+        buf.append(item)
+        if len(buf) >= size:
+            yield buf
+            buf = []
+    if buf:
+        yield buf
+
+
+def _resolve_worker_count(workers: int | None) -> int:
+    main_file = getattr(sys.modules.get('__main__'), '__file__', None)
+    if not main_file or main_file == '<stdin>':
+        return 1
+    if workers is None or workers <= 0:
+        return max(1, min(8, os.cpu_count() or 1))
+    return max(1, int(workers))
+
+
+def _bounded_pool_map(pool: ProcessPoolExecutor, fn, items: Iterable[Any], max_in_flight: int):
+    """保持输入顺序提交并发任务，限制在途 future 数量以避免慢消费时积压内存。"""
+    it = iter(items)
+    pending: deque = deque()
+    limit = max(1, int(max_in_flight))
+    for _ in range(limit):
+        try:
+            pending.append(pool.submit(fn, next(it)))
+        except StopIteration:
+            break
+    while pending:
+        fut = pending.popleft()
+        try:
+            pending.append(pool.submit(fn, next(it)))
+        except StopIteration:
+            pass
+        yield fut.result()
+
+
+def _mark_resolution_dirty(wh: sqlite3.Connection) -> None:
+    wh.execute("INSERT OR REPLACE INTO meta_sync_state (key, value) VALUES ('resolution_dirty', '1')")
+
+
 class _IdentityBatch:
     """在单批次内聚合 (uid, uname, face_sha1, wealth_level, ts)，独立追踪有效昵称观测时间戳。"""
 
@@ -765,8 +828,38 @@ class _IdentityBatch:
                 if ts > fspan[1]:
                     fspan[1] = ts
 
-    def flush(self, wh: sqlite3.Connection, registry: _RoomRegistry | None = None) -> tuple[int, int]:
+    def flush(
+        self,
+        wh: sqlite3.Connection,
+        registry: _RoomRegistry | None = None,
+        delta: _DictionaryDelta | None = None,
+    ) -> tuple[int, int]:
         if self.users:
+            if delta is not None:
+                existing_users: dict[int, tuple[str | None, float | None]] = {}
+                for chunk in _chunked(self.users.keys()):
+                    ph = ','.join('?' for _ in chunk)
+                    for row_uid, old_fc, old_ts in wh.execute(
+                        f'SELECT uid, first_char, latest_uname_ts FROM dim_users WHERE uid IN ({ph})',
+                        chunk,
+                    ):
+                        existing_users[int(row_uid)] = (old_fc, old_ts)
+                for uid, rec in self.users.items():
+                    prev = existing_users.get(uid)
+                    new_fc, new_ts = rec[1], rec[2]
+                    if prev is None:
+                        delta.new_md5s.add(uid_md5(uid))
+                        if new_fc is not None:
+                            delta.changed_crc32s.add(uid_crc32(uid))
+                    else:
+                        old_fc, old_ts = prev
+                        if (
+                            new_fc is not None
+                            and (old_fc is None or old_ts is None or (new_ts is not None and new_ts >= old_ts))
+                            and new_fc != old_fc
+                        ):
+                            delta.changed_crc32s.add(uid_crc32(uid))
+                            delta.changed_fchar_uids.add(uid)
             wh.executemany(
                 """
                 INSERT INTO dim_users (
@@ -807,6 +900,19 @@ class _IdentityBatch:
                 ],
             )
         if self.faces:
+            if delta is not None:
+                existing_pairs: set[tuple[str, int]] = set()
+                unique_shas = {sha1 for sha1, _ in self.faces}
+                for chunk in _chunked(unique_shas):
+                    ph = ','.join('?' for _ in chunk)
+                    for row_sha, row_uid in wh.execute(
+                        f'SELECT face_sha1, uid FROM dim_user_faces WHERE face_sha1 IN ({ph})',
+                        chunk,
+                    ):
+                        existing_pairs.add((row_sha, int(row_uid)))
+                for sha1, uid in self.faces:
+                    if (sha1, uid) not in existing_pairs:
+                        delta.touched_faces.add(sha1)
             wh.executemany(
                 """
                 INSERT INTO dim_user_faces (face_sha1, uid, first_seen_ts, last_seen_ts)
@@ -875,6 +981,7 @@ def _scan_single_source(
     source_name: str,
     db_path: Path,
     registry: _RoomRegistry | None = None,
+    delta: _DictionaryDelta | None = None,
 ) -> dict[str, Any]:
     resolved_db = db_path.resolve()
     cur_row = wh.execute(
@@ -1010,7 +1117,9 @@ def _scan_single_source(
                 last_tl_id = max_tl_id
 
     with wh:
-        touched_users, touched_faces = batch.flush(wh, registry)
+        touched_users, touched_faces = batch.flush(wh, registry, delta=delta)
+        if touched_users > 0 or touched_faces > 0:
+            _mark_resolution_dirty(wh)
         wh.execute(
             """
             INSERT INTO meta_source_cursors (
@@ -1132,68 +1241,12 @@ def _insert_transcripts(wh, rows):
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''', rows)
 
 
-def _ingest_completed_session(
-    wh: sqlite3.Connection,
-    warehouse_path: Path,
-    session_dir: Path,
-    source_by_db: dict[Path, str],
-    force_reingest: bool,
-    registry: _RoomRegistry | None = None,
-) -> dict[str, Any]:
-    wf_path = session_dir / 'workflow.json'
-    cfg_path = session_dir / 'config.json'
-    state_path = session_dir / 'state.json'
-    if not (wf_path.is_file() and cfg_path.is_file() and state_path.is_file()):
-        return {'status': 'skipped_incomplete'}
-
-    workflow = json.loads(wf_path.read_text())
-    if workflow.get('stage') != 'completed':
-        return {'status': 'skipped_not_completed'}
-
-    config = load_config(cfg_path)
-    db_path = Path(config['database'])
-    assert_distinct_warehouse_path(warehouse_path, [db_path])
-    resolved_db = db_path.resolve()
-
-    skey = _compute_session_key(config)
-    existing = wh.execute(
-        'SELECT extractor_version, transcript_basis, start_ts, cutoff_ts FROM dim_sessions WHERE session_key = ?',
-        (skey,),
-    ).fetchone()
-    current = existing is not None and existing[0] == EXTRACTOR_VERSION and not force_reingest
-    if current and not (existing[1] in ('realtime_asr', 'offline_asr') and config.get('content_mode') == 'talk'
-                        and config.get('talk_finalize')):
-        return {'status': 'skipped_already_ingested', 'session_key': skey}
-
-    talk_rows = _completed_talk_rows(config)
-    if current and talk_rows is None:
-        return {'status': 'skipped_already_ingested', 'session_key': skey}
-
-    state_data = json.loads(state_path.read_text())
-    start_ts = epoch(config['start_utc'])
-    cutoff_ts = min(float(state_data.get('cutoff', state_data.get('last_live_at', start_ts))), float(config['deadline']))
-    if cutoff_ts < start_ts:
-        raise ValueError(f'场次 {skey} 的截止时间早于开播时间')
-
-    # 范围不变时只刷新转写；若封口范围也变化，其他事实表须随场次一起重入。
-    transcript_rows, has_verified_reviews = _project_transcripts(config, skey, start_ts, cutoff_ts, talk_rows)
-    if current and (start_ts, cutoff_ts) == existing[2:]:
-        with wh:
-            changed = wh.execute('''UPDATE dim_sessions SET transcript_basis = 'finalized_talk', ingested_at_utc = ?
-                WHERE session_key = ? AND extractor_version = ? AND transcript_basis = ?
-                AND start_ts = ? AND cutoff_ts = ?''', (utc_now_iso(), skey, *existing)).rowcount
-            if changed:
-                wh.execute('DELETE FROM fact_transcripts WHERE session_key = ?', (skey,))
-                _insert_transcripts(wh, transcript_rows)
-        if changed:
-            return {'status': 'refreshed_talk_transcript', 'session_key': skey, 'transcripts': len(transcript_rows)}
-        return {'status': 'skipped_already_ingested', 'session_key': skey}
-
-    source_instance = source_by_db.get(resolved_db) or ('anonymous' if config.get('local_only') else 'account')
-    room_id = str(config['room_id'])
-    platform_room_id = str(config.get('platform_room_id') or room_id)
-
-    # 2. 只读读取源库本场窗口事件，保留原始协议线索
+def _read_session_raw_and_identities(
+    resolved_db: Path,
+    room_id: str,
+    start_ts: float,
+    cutoff_ts: float,
+) -> tuple[list[tuple[int, str, str, dict[str, Any]]], list[tuple[int, str, str, dict[str, Any]]], _IdentityBatch]:
     raw_rows: list[tuple[int, str, str, dict[str, Any]]] = []
     tl_rows: list[tuple[int, str, str, dict[str, Any]]] = []
     batch = _IdentityBatch()
@@ -1235,8 +1288,171 @@ def _ingest_completed_session(
                     extracted = extract_timeline_identity(tdata)
                     if extracted is not None:
                         batch.add(extracted[0], extracted[1], None, 0, epoch(at_utc))
+    return raw_rows, tl_rows, batch
 
+
+def _plan_session_ingest(
+    wh: sqlite3.Connection,
+    warehouse_path: Path,
+    session_dir: Path,
+    source_by_db: dict[Path, str],
+    force_reingest: bool,
+    registry: _RoomRegistry | None = None,
+    *,
+    defer_talk_refresh: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """主线程快速预筛：跳过已完成或处理仅转写刷新，需要完整解码时返回可序列化任务规格。"""
+    wf_path = session_dir / 'workflow.json'
+    cfg_path = session_dir / 'config.json'
+    state_path = session_dir / 'state.json'
+    if not (wf_path.is_file() and cfg_path.is_file() and state_path.is_file()):
+        return {'status': 'skipped_incomplete'}, None
+
+    workflow = json.loads(wf_path.read_text())
+    if workflow.get('stage') != 'completed':
+        return {'status': 'skipped_not_completed'}, None
+
+    config = load_config(cfg_path)
+    db_path = Path(config['database'])
+    assert_distinct_warehouse_path(warehouse_path, [db_path])
+    resolved_db = db_path.resolve()
+
+    skey = _compute_session_key(config)
+    existing = wh.execute(
+        'SELECT extractor_version, transcript_basis, start_ts, cutoff_ts FROM dim_sessions WHERE session_key = ?',
+        (skey,),
+    ).fetchone()
+    current = existing is not None and existing[0] == EXTRACTOR_VERSION and not force_reingest
+    if current and not (existing[1] in ('realtime_asr', 'offline_asr') and config.get('content_mode') == 'talk'
+                        and config.get('talk_finalize')):
+        return {'status': 'skipped_already_ingested', 'session_key': skey}, None
+
+    talk_rows = _completed_talk_rows(config)
+    if current and talk_rows is None:
+        return {'status': 'skipped_already_ingested', 'session_key': skey}, None
+
+    state_data = json.loads(state_path.read_text())
+    start_ts = epoch(config['start_utc'])
+    cutoff_ts = min(float(state_data.get('cutoff', state_data.get('last_live_at', start_ts))), float(config['deadline']))
+    if cutoff_ts < start_ts:
+        raise ValueError(f'场次 {skey} 的截止时间早于开播时间')
+
+    # 范围不变时只刷新转写；若封口范围也变化，其他事实表须随场次一起重入。
+    if current and (start_ts, cutoff_ts) == existing[2:]:
+        if defer_talk_refresh:
+            return {'status': '_defer_talk_refresh'}, None
+        transcript_rows, _ = _project_transcripts(config, skey, start_ts, cutoff_ts, talk_rows)
+        with wh:
+            changed = wh.execute('''UPDATE dim_sessions SET transcript_basis = 'finalized_talk', ingested_at_utc = ?
+                WHERE session_key = ? AND extractor_version = ? AND transcript_basis = ?
+                AND start_ts = ? AND cutoff_ts = ?''', (utc_now_iso(), skey, *existing)).rowcount
+            if changed:
+                wh.execute('DELETE FROM fact_transcripts WHERE session_key = ?', (skey,))
+                _insert_transcripts(wh, transcript_rows)
+        if changed:
+            return {'status': 'refreshed_talk_transcript', 'session_key': skey, 'transcripts': len(transcript_rows)}, None
+        return {'status': 'skipped_already_ingested', 'session_key': skey}, None
+
+    source_instance = source_by_db.get(resolved_db) or ('anonymous' if config.get('local_only') else 'account')
+    room_id = str(config['room_id'])
+    platform_room_id = str(config.get('platform_room_id') or room_id)
+    reg_hint = registry.lookup(
+        anchor_uid=pos_int(config.get('anchor_uid')),
+        room_ids=(platform_room_id, room_id),
+    ) if registry else None
+    db_row = wh.execute(
+        'SELECT anchor_uid FROM dim_rooms WHERE (room_id IN (?, ?) OR short_room_id IN (?, ?)) '
+        'AND anchor_uid IS NOT NULL LIMIT 1',
+        (room_id, platform_room_id, room_id, platform_room_id),
+    ).fetchone()
+    db_anchor_hint = int(db_row[0]) if db_row and db_row[0] else None
+
+    return None, {
+        'config': config,
+        'talk_rows': talk_rows,
+        'skey': skey,
+        'resolved_db': str(resolved_db),
+        'source_instance': source_instance,
+        'room_id': room_id,
+        'platform_room_id': platform_room_id,
+        'start_ts': start_ts,
+        'cutoff_ts': cutoff_ts,
+        'reg_anchor_hint': reg_hint.anchor_uid if reg_hint and reg_hint.anchor_uid else None,
+        'db_anchor_hint': db_anchor_hint,
+    }
+
+
+def _extract_session_work_item(spec: dict[str, Any]) -> dict[str, Any]:
+    """纯只读、可跨进程并行的单场提取：读取源库原始报文并完成指标/事件/连麦解码（不碰数仓与磁盘标注历史）。"""
+    config = spec['config']
+    room_id = spec['room_id']
+    platform_room_id = spec['platform_room_id']
+    start_ts = spec['start_ts']
+    cutoff_ts = spec['cutoff_ts']
+
+    raw_rows, tl_rows, batch = _read_session_raw_and_identities(
+        Path(spec['resolved_db']), room_id, start_ts, cutoff_ts,
+    )
     metric_rows = extract_room_metrics(room_id, start_ts, cutoff_ts, raw_rows)
+    worker_anchor = (
+        batch.room_anchors.get(room_id)
+        or batch.room_anchors.get(platform_room_id)
+        or spec['reg_anchor_hint']
+        or pos_int(config.get('anchor_uid'))
+        or spec['db_anchor_hint']
+    )
+    norm_events = extract_session_events(
+        room_id, start_ts, cutoff_ts, raw_rows, tl_rows, anchor_uid=worker_anchor,
+    )
+    cohost_rows = extract_cohost_intervals(
+        room_id,
+        start_ts,
+        cutoff_ts,
+        raw_rows,
+        platform_room_id=platform_room_id,
+        anchor_uid=worker_anchor,
+    )
+    return {
+        'batch_users': batch.users,
+        'batch_faces': batch.faces,
+        'batch_room_anchors': batch.room_anchors,
+        'batch_room_times': batch.room_times,
+        'metric_rows': metric_rows,
+        'worker_anchor': worker_anchor,
+        'norm_events': norm_events,
+        'cohost_rows': cohost_rows,
+    }
+
+
+def _commit_extracted_session(
+    wh: sqlite3.Connection,
+    spec: dict[str, Any],
+    extracted: dict[str, Any],
+    registry: _RoomRegistry | None = None,
+    delta: _DictionaryDelta | None = None,
+) -> dict[str, Any]:
+    """主线程按确定性顺序完成转写投影与入库提交；若房间主播 UID 刚被前序场发现，则从同一快照重提整场。"""
+    config = spec['config']
+    skey = spec['skey']
+    resolved_db = Path(spec['resolved_db'])
+    source_instance = spec['source_instance']
+    room_id = spec['room_id']
+    platform_room_id = spec['platform_room_id']
+    start_ts = spec['start_ts']
+    cutoff_ts = spec['cutoff_ts']
+    talk_rows = spec['talk_rows']
+
+    # 转写投影可能读取正在更新的数仓或落盘标注历史，严格留在主线程按原顺序执行。
+    transcript_rows, has_verified_reviews = _project_transcripts(config, skey, start_ts, cutoff_ts, talk_rows)
+
+    batch = _IdentityBatch()
+    batch.users = extracted['batch_users']
+    batch.faces = extracted['batch_faces']
+    batch.room_anchors = extracted['batch_room_anchors']
+    batch.room_times = extracted['batch_room_times']
+    metric_rows = extracted['metric_rows']
+    norm_events = extracted['norm_events']
+    cohost_rows = extracted['cohost_rows']
 
     reg_meta = registry.lookup(
         anchor_uid=pos_int(config.get('anchor_uid')) or batch.room_anchors.get(room_id),
@@ -1256,6 +1472,32 @@ def _ingest_completed_session(
         or pos_int(config.get('anchor_uid'))
         or db_anchor
     )
+    if known_anchor != extracted['worker_anchor']:
+        raw_rows, tl_rows, batch = _read_session_raw_and_identities(resolved_db, room_id, start_ts, cutoff_ts)
+        metric_rows = extract_room_metrics(room_id, start_ts, cutoff_ts, raw_rows)
+        reg_meta = registry.lookup(
+            anchor_uid=pos_int(config.get('anchor_uid')) or batch.room_anchors.get(room_id),
+            room_ids=(platform_room_id, room_id),
+        ) if registry else None
+        known_anchor = (
+            batch.room_anchors.get(room_id)
+            or batch.room_anchors.get(platform_room_id)
+            or (reg_meta.anchor_uid if reg_meta and reg_meta.anchor_uid else None)
+            or pos_int(config.get('anchor_uid'))
+            or db_anchor
+        )
+        norm_events = extract_session_events(
+            room_id, start_ts, cutoff_ts, raw_rows, tl_rows, anchor_uid=known_anchor,
+        )
+        cohost_rows = extract_cohost_intervals(
+            room_id,
+            start_ts,
+            cutoff_ts,
+            raw_rows,
+            platform_room_id=platform_room_id,
+            anchor_uid=known_anchor,
+        )
+
     if known_anchor:
         anchor_rows = wh.execute(
             'SELECT room_id, anchor_uid, short_room_id, room_label, track_category FROM dim_rooms WHERE anchor_uid = ?',
@@ -1288,17 +1530,6 @@ def _ingest_completed_session(
         else _pick_short_room_id(canonical_room_id, all_candidate_rids)
     )
 
-    norm_events = extract_session_events(
-        room_id, start_ts, cutoff_ts, raw_rows, tl_rows, anchor_uid=known_anchor,
-    )
-    cohost_rows = extract_cohost_intervals(
-        room_id,
-        start_ts,
-        cutoff_ts,
-        raw_rows,
-        platform_room_id=platform_room_id,
-        anchor_uid=known_anchor,
-    )
     # 仅依据公屏非礼物互动判定房间是否允许展示外房粉丝牌，避免受 SEND_GIFT_V2 外层 medal_info 污染。
     ext_probe_events = [ev for ev in norm_events if ev.get('kind') in ('danmaku', 'entry', 'like')]
     observed_medal_ruids = {ev['medal_ruid'] for ev in ext_probe_events if ev.get('medal_ruid')}
@@ -1341,7 +1572,8 @@ def _ingest_completed_session(
     now_str = utc_now_iso()
 
     with wh:
-        batch.flush(wh, registry)
+        _mark_resolution_dirty(wh)
+        batch.flush(wh, registry, delta=delta)
         wh.execute(
             """
             INSERT INTO dim_rooms (
@@ -1482,51 +1714,324 @@ def _ingest_completed_session(
     }
 
 
-def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int]:
-    """双向消解匿名弹幕 crc32+首字（含同场/同房共现消歧与碰撞保护），刷新 presence 并清除 dirty 标记。"""
-    crc_candidates: dict[tuple[str, str], list[int]] = {}
-    for uid, crc, fchar in wh.execute(
-        'SELECT uid, uid_crc32, first_char FROM dim_users WHERE first_char IS NOT NULL'
-    ):
-        crc_candidates.setdefault((crc, fchar), []).append(int(uid))
+def _ingest_completed_session(
+    wh: sqlite3.Connection,
+    warehouse_path: Path,
+    session_dir: Path,
+    source_by_db: dict[Path, str],
+    force_reingest: bool,
+    registry: _RoomRegistry | None = None,
+    delta: _DictionaryDelta | None = None,
+) -> dict[str, Any]:
+    quick_res, spec = _plan_session_ingest(
+        wh, warehouse_path, session_dir, source_by_db, force_reingest, registry=registry,
+    )
+    if quick_res is not None or spec is None:
+        return quick_res or {'status': 'skipped_incomplete'}
+    extracted = _extract_session_work_item(spec)
+    return _commit_extracted_session(wh, spec, extracted, registry=registry, delta=delta)
 
+
+_PRESENCE_WORKER_STATE: dict[str, Any] = {}
+
+
+_MULTI_FACE_OWNER = object()
+
+
+def _load_resolution_maps(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, int], dict[int, tuple[str, str | None]], dict[tuple[str, str], list[int]], dict[str, int]]:
+    md5_to_uid: dict[str, int] = {}
+    uid_crc_fchar: dict[int, tuple[str, str | None]] = {}
+    crc_candidates: dict[tuple[str, str], list[int]] = {}
+    for uid, md5, crc, fchar in conn.execute('SELECT uid, uid_md5, uid_crc32, first_char FROM dim_users'):
+        u = int(uid)
+        md5_to_uid[md5] = u
+        uid_crc_fchar[u] = (crc, fchar)
+        if fchar is not None:
+            crc_candidates.setdefault((crc, fchar), []).append(u)
+
+    face_owner: dict[str, Any] = {}
+    for fsha, uid in conn.execute('SELECT face_sha1, uid FROM dim_user_faces'):
+        u = int(uid)
+        prev = face_owner.get(fsha)
+        if prev is None:
+            face_owner[fsha] = u
+        elif prev != u:
+            face_owner[fsha] = _MULTI_FACE_OWNER
+    unique_face = {fsha: u for fsha, u in face_owner.items() if u is not _MULTI_FACE_OWNER}
+    return md5_to_uid, uid_crc_fchar, crc_candidates, unique_face
+
+
+def _aggregate_presence_for_sessions(
+    conn: sqlite3.Connection,
+    session_keys: list[str],
+    md5_to_uid: dict[str, int],
+    uid_crc_fchar: dict[int, tuple[str, str | None]],
+    unique_face: dict[str, int],
+) -> list[tuple[Any, ...]]:
+    """按主键 (session_key, event_seq) 单遍流式聚合 fact_session_presence，与 v_resolved_events 口径逐行等价。"""
+    out_rows: list[tuple[Any, ...]] = []
+    sql = """
+        SELECT
+            event_seq, room_id, event_ts, kind, is_mystery,
+            raw_uid, clue_first_char, clue_md5, clue_face_sha1, clue_crc32,
+            resolved_crc32_uid, inferred_uid, inference_method,
+            wealth_level, guard_level,
+            medal_ruid, medal_room_id, medal_name, medal_level,
+            worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level,
+            paid_milli_yuan, output_milli_yuan
+        FROM fact_events
+        WHERE session_key = ?
+        ORDER BY event_seq
+    """
+    for skey in session_keys:
+        actors: dict[str, list[Any]] = {}
+        for row in conn.execute(sql, (skey,)):
+            (
+                ev_seq, room_id, ev_ts, kind, is_mystery,
+                raw_uid, clue_fc, clue_md5, clue_face, clue_crc,
+                res_crc_uid, inf_uid, inf_method,
+                wealth, guard,
+                m_ruid, m_rid, m_name, m_lv,
+                wm_ruid, wm_name, wm_lv, wm_gl,
+                paid, output,
+            ) = row
+
+            if is_mystery == 1:
+                resolved_uid = None
+                actor_key = f'mystery:{skey}:{ev_seq}'
+            elif inf_method == 'blind_box_first_rank_window':
+                resolved_uid = None
+                actor_key = f'anon:{skey}:{ev_seq}'
+            else:
+                u_md5 = (
+                    md5_to_uid.get(clue_md5)
+                    if (is_mystery == 0 and raw_uid is None and clue_md5 is not None)
+                    else None
+                )
+                u_face_uid = None
+                if (
+                    is_mystery == 0
+                    and raw_uid is None
+                    and u_md5 is None
+                    and (kind != 'danmaku' or res_crc_uid is None)
+                    and clue_face is not None
+                ):
+                    f_uid = unique_face.get(clue_face)
+                    if f_uid is not None:
+                        meta = uid_crc_fchar.get(f_uid)
+                        if meta is not None:
+                            u_crc, u_fchar = meta
+                            if kind != 'danmaku':
+                                u_face_uid = f_uid
+                            elif clue_crc is not None:
+                                if clue_crc == u_crc:
+                                    u_face_uid = f_uid
+                            elif clue_fc is None or u_fchar is None or clue_fc == u_fchar:
+                                u_face_uid = f_uid
+
+                eff_uid = (
+                    raw_uid if raw_uid is not None
+                    else u_md5 if u_md5 is not None
+                    else res_crc_uid if res_crc_uid is not None
+                    else u_face_uid if u_face_uid is not None
+                    else inf_uid
+                )
+                if eff_uid is not None:
+                    resolved_uid = eff_uid
+                    actor_key = f'uid:{eff_uid}'
+                elif clue_md5 is not None:
+                    resolved_uid = None
+                    actor_key = f'md5:{clue_md5}'
+                elif clue_crc is not None:
+                    resolved_uid = None
+                    actor_key = (
+                        f'crc32:{room_id}:{clue_crc}:{clue_fc}'
+                        if clue_fc is not None
+                        else f'crc32:{room_id}:{clue_crc}'
+                    )
+                else:
+                    resolved_uid = None
+                    actor_key = f'anon:{skey}:{ev_seq}'
+
+            acc = actors.get(actor_key)
+            if acc is None:
+                # [0:room_id, 1:resolved_uid, 2:first_ts, 3:last_ts,
+                #  4:entry, 5:danmaku, 6:like, 7:gift, 8:paid, 9:output,
+                #  10:max_wealth, 11:min_guard,
+                #  12:m_key, 13:m_ruid, 14:m_rid, 15:m_name, 16:m_lv,
+                #  17:wm_key, 18:wm_ruid, 19:wm_name, 20:wm_lv, 21:wm_gl]
+                acc = [
+                    room_id, resolved_uid, ev_ts, ev_ts,
+                    0, 0, 0, 0, 0, 0,
+                    None, None,
+                    None, None, None, None, None,
+                    None, None, None, None, None,
+                ]
+                actors[actor_key] = acc
+            else:
+                if room_id < acc[0]:
+                    acc[0] = room_id
+                if resolved_uid is not None and (acc[1] is None or resolved_uid > acc[1]):
+                    acc[1] = resolved_uid
+                if ev_ts < acc[2]:
+                    acc[2] = ev_ts
+                if ev_ts > acc[3]:
+                    acc[3] = ev_ts
+
+            if kind == 'entry':
+                acc[4] += 1
+            elif kind == 'danmaku':
+                acc[5] += 1
+            elif kind == 'like':
+                acc[6] += 1
+            elif kind in ('gift', 'guard', 'sc'):
+                acc[7] += 1
+
+            if paid:
+                acc[8] += paid
+            if output:
+                acc[9] += output
+            if wealth is not None and (acc[10] is None or wealth > acc[10]):
+                acc[10] = wealth
+            if guard in (1, 2, 3) and (acc[11] is None or guard < acc[11]):
+                acc[11] = guard
+
+            if m_lv is not None or m_name is not None or m_ruid is not None:
+                m_key = (ev_ts, ev_seq)
+                if acc[12] is None or m_key > acc[12]:
+                    acc[12] = m_key
+                    acc[13] = m_ruid
+                    acc[14] = m_rid
+                    acc[15] = m_name
+                    acc[16] = m_lv
+
+            if wm_lv is not None or wm_name is not None or wm_ruid is not None:
+                wm_key = (ev_ts, ev_seq)
+                if acc[17] is None or wm_key > acc[17]:
+                    acc[17] = wm_key
+                    acc[18] = wm_ruid
+                    acc[19] = wm_name
+                    acc[20] = wm_lv
+                    acc[21] = wm_gl
+
+        for actor_key, acc in actors.items():
+            out_rows.append((
+                skey, actor_key, acc[0], acc[1], acc[2], acc[3],
+                acc[4], acc[5], acc[6], acc[7], acc[8], acc[9],
+                0 if acc[10] is None else acc[10], acc[11],
+                acc[13], acc[14], acc[15], acc[16],
+                acc[18], acc[19], acc[20], acc[21],
+            ))
+    return out_rows
+
+
+def _init_presence_worker(warehouse_path_str: str) -> None:
+    conn = open_readonly_sqlite(Path(warehouse_path_str))
+    md5_to_uid, uid_crc_fchar, _, unique_face = _load_resolution_maps(conn)
+    _PRESENCE_WORKER_STATE.clear()
+    _PRESENCE_WORKER_STATE['conn'] = conn
+    _PRESENCE_WORKER_STATE['md5_to_uid'] = md5_to_uid
+    _PRESENCE_WORKER_STATE['uid_crc_fchar'] = uid_crc_fchar
+    _PRESENCE_WORKER_STATE['unique_face'] = unique_face
+
+
+def _presence_worker_chunk(session_keys: list[str]) -> list[tuple[Any, ...]]:
+    return _aggregate_presence_for_sessions(
+        _PRESENCE_WORKER_STATE['conn'],
+        session_keys,
+        _PRESENCE_WORKER_STATE['md5_to_uid'],
+        _PRESENCE_WORKER_STATE['uid_crc_fchar'],
+        _PRESENCE_WORKER_STATE['unique_face'],
+    )
+
+
+def _resolve_danmaku_crc32_and_presence(
+    wh: sqlite3.Connection,
+    *,
+    warehouse_path: Path | None = None,
+    delta: _DictionaryDelta | None = None,
+    ingested_session_keys: Iterable[str] = (),
+    force_full: bool = False,
+    workers: int | None = None,
+) -> dict[str, int]:
+    """双向消解匿名弹幕 crc32+首字（含同场/同房共现消歧与碰撞保护），并按脏场次单遍重建 presence。"""
+    md5_to_uid, uid_crc_fchar, crc_candidates, unique_face = _load_resolution_maps(wh)
+    ingested_set = set(ingested_session_keys)
+
+    colliding_uids = {u for cands in crc_candidates.values() if len(cands) > 1 for u in cands}
     session_known: dict[str, set[int]] = {}
     room_known: dict[str, set[int]] = {}
-    for skey, rid, ruid in wh.execute(
-        """
-        SELECT
-            e.session_key,
-            e.room_id,
-            COALESCE(e.raw_uid, u_md5.uid, u_face.uid, e.inferred_uid) AS firm_uid
-        FROM fact_events e
-        LEFT JOIN dim_users u_md5 ON e.is_mystery = 0 AND e.raw_uid IS NULL AND e.clue_md5 = u_md5.uid_md5
-        LEFT JOIN v_unique_face_uid u_face
-            ON e.is_mystery = 0
-           AND e.kind != 'danmaku'
-           AND e.raw_uid IS NULL
-           AND u_md5.uid IS NULL
-           AND e.clue_face_sha1 = u_face.face_sha1
-        WHERE e.is_mystery = 0
-          AND e.inference_method IS NOT 'blind_box_first_rank_window'
-          AND COALESCE(e.raw_uid, u_md5.uid, u_face.uid, e.inferred_uid) IS NOT NULL
-        GROUP BY e.session_key, e.room_id, firm_uid
-        """
-    ):
-        u_int = int(ruid)
-        session_known.setdefault(skey, set()).add(u_int)
-        room_known.setdefault(rid, set()).add(u_int)
+    if colliding_uids:
+        # 仅在确实存在 (crc32, 首字) 多候选碰撞时才扫描全库确凿出场集合，且物化唯一头像索引避免重复聚合。
+        wh.execute('DROP TABLE IF EXISTS temp._tmp_unique_face_uid')
+        wh.execute(
+            'CREATE TEMP TABLE _tmp_unique_face_uid ('
+            '  face_sha1 TEXT PRIMARY KEY, uid INTEGER NOT NULL'
+            ') WITHOUT ROWID'
+        )
+        wh.executemany(
+            'INSERT INTO temp._tmp_unique_face_uid (face_sha1, uid) VALUES (?, ?)',
+            unique_face.items(),
+        )
+        for skey, rid, ruid in wh.execute(
+            """
+            SELECT
+                e.session_key,
+                e.room_id,
+                COALESCE(e.raw_uid, u_md5.uid, u_face.uid, e.inferred_uid) AS firm_uid
+            FROM fact_events e
+            LEFT JOIN dim_users u_md5 ON e.is_mystery = 0 AND e.raw_uid IS NULL AND e.clue_md5 = u_md5.uid_md5
+            LEFT JOIN temp._tmp_unique_face_uid u_face
+                ON e.is_mystery = 0
+               AND e.kind != 'danmaku'
+               AND e.raw_uid IS NULL
+               AND u_md5.uid IS NULL
+               AND e.clue_face_sha1 = u_face.face_sha1
+            WHERE e.is_mystery = 0
+              AND e.inference_method IS NOT 'blind_box_first_rank_window'
+              AND COALESCE(e.raw_uid, u_md5.uid, u_face.uid, e.inferred_uid) IS NOT NULL
+            GROUP BY e.session_key, e.room_id, firm_uid
+            """
+        ):
+            u_int = int(ruid)
+            if u_int in colliding_uids:
+                session_known.setdefault(skey, set()).add(u_int)
+                room_known.setdefault(rid, set()).add(u_int)
+        wh.execute('DROP TABLE IF EXISTS temp._tmp_unique_face_uid')
 
-    updates: list[tuple[int | None, str | None, str, str, str | None]] = []
-    groups = wh.execute(
-        """
-        SELECT session_key, room_id, clue_crc32, clue_first_char,
-               MAX(COALESCE(resolved_crc32_uid, -1)) AS cur_uid,
-               MAX(COALESCE(crc32_status, '')) AS cur_status
-        FROM fact_events
-        WHERE kind = 'danmaku' AND is_mystery = 0 AND raw_uid IS NULL AND clue_crc32 IS NOT NULL
-        GROUP BY session_key, room_id, clue_crc32, clue_first_char
-        """
-    ).fetchall()
+    updates: list[tuple[int | None, str | None, str, str, str, str | None]] = []
+    need_full_crc_scan = force_full or delta is None or bool(delta.changed_crc32s) or bool(colliding_uids)
+    groups: list[tuple[Any, ...]] = []
+    if need_full_crc_scan:
+        groups = wh.execute(
+            """
+            SELECT session_key, room_id, clue_crc32, clue_first_char,
+                   MAX(COALESCE(resolved_crc32_uid, -1)) AS cur_uid,
+                   MAX(COALESCE(crc32_status, '')) AS cur_status
+            FROM fact_events
+            WHERE kind = 'danmaku' AND is_mystery = 0 AND raw_uid IS NULL AND clue_crc32 IS NOT NULL
+            GROUP BY session_key, room_id, clue_crc32, clue_first_char
+            """
+        ).fetchall()
+    elif ingested_set:
+        for chunk in _chunked(sorted(ingested_set)):
+            ph = ','.join('?' for _ in chunk)
+            groups.extend(
+                wh.execute(
+                    f"""
+                    SELECT session_key, room_id, clue_crc32, clue_first_char,
+                           MAX(COALESCE(resolved_crc32_uid, -1)) AS cur_uid,
+                           MAX(COALESCE(crc32_status, '')) AS cur_status
+                    FROM fact_events
+                    WHERE session_key IN ({ph})
+                      AND kind = 'danmaku' AND is_mystery = 0 AND raw_uid IS NULL AND clue_crc32 IS NOT NULL
+                    GROUP BY session_key, room_id, clue_crc32, clue_first_char
+                    """,
+                    chunk,
+                ).fetchall()
+            )
 
     resolved_groups = 0
     ambiguous_groups = 0
@@ -1560,92 +2065,116 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
                     ambiguous_groups += 1
 
         if (new_uid if new_uid is not None else -1) != cur_uid or (new_status or '') != cur_status:
-            updates.append((new_uid, new_status, skey, crc, fchar))
+            updates.append((new_uid, new_status, rid, crc, skey, fchar))
 
-    with wh:
-        if updates:
+    crc_updated_sessions = {skey for _, _, _, _, skey, _ in updates}
+    if updates:
+        with wh:
+            _mark_resolution_dirty(wh)
             wh.executemany(
                 """
                 UPDATE fact_events
                 SET resolved_crc32_uid = ?, crc32_status = ?
-                WHERE session_key = ? AND kind = 'danmaku' AND is_mystery = 0
-                  AND raw_uid IS NULL AND clue_crc32 = ? AND clue_first_char IS ?
+                WHERE room_id = ? AND clue_crc32 = ? AND session_key = ?
+                  AND kind = 'danmaku' AND is_mystery = 0
+                  AND raw_uid IS NULL AND clue_first_char IS ?
                 """,
                 updates,
             )
 
-        wh.execute('DELETE FROM fact_session_presence')
-        wh.execute(
-            """
-            INSERT INTO fact_session_presence (
-                session_key, actor_key, room_id, resolved_uid, first_event_ts, last_event_ts,
-                entry_count, danmaku_count, like_count, gift_event_count,
-                paid_milli_yuan, output_milli_yuan, max_wealth_level, guard_level,
-                medal_ruid, medal_room_id, medal_name, medal_level,
-                worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
-            )
-            WITH resolved AS (
-                SELECT * FROM v_resolved_events
-            ),
-            latest_medal AS (
-                SELECT session_key, actor_key, medal_ruid, medal_room_id, medal_name, medal_level
-                FROM (
-                    SELECT session_key, actor_key, medal_ruid, medal_room_id, medal_name, medal_level,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY session_key, actor_key
-                               ORDER BY event_ts DESC, event_seq DESC
-                           ) AS rn
-                    FROM resolved
-                    WHERE medal_level IS NOT NULL OR medal_name IS NOT NULL OR medal_ruid IS NOT NULL
-                )
-                WHERE rn = 1
-            ),
-            latest_worn_medal AS (
-                SELECT session_key, actor_key,
-                       worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
-                FROM (
-                    SELECT session_key, actor_key,
-                           worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY session_key, actor_key
-                               ORDER BY event_ts DESC, event_seq DESC
-                           ) AS rn
-                    FROM resolved
-                    WHERE worn_medal_level IS NOT NULL OR worn_medal_name IS NOT NULL OR worn_medal_ruid IS NOT NULL
-                )
-                WHERE rn = 1
-            )
-            SELECT
-                r.session_key,
-                r.actor_key,
-                MIN(r.room_id) AS room_id,
-                MAX(r.resolved_uid) AS resolved_uid,
-                MIN(r.event_ts) AS first_event_ts,
-                MAX(r.event_ts) AS last_event_ts,
-                SUM(CASE WHEN r.kind = 'entry' THEN 1 ELSE 0 END) AS entry_count,
-                SUM(CASE WHEN r.kind = 'danmaku' THEN 1 ELSE 0 END) AS danmaku_count,
-                SUM(CASE WHEN r.kind = 'like' THEN 1 ELSE 0 END) AS like_count,
-                SUM(CASE WHEN r.kind IN ('gift', 'guard', 'sc') THEN 1 ELSE 0 END) AS gift_event_count,
-                SUM(COALESCE(r.paid_milli_yuan, 0)) AS paid_milli_yuan,
-                SUM(COALESCE(r.output_milli_yuan, 0)) AS output_milli_yuan,
-                COALESCE(MAX(r.wealth_level), 0) AS max_wealth_level,
-                MIN(CASE WHEN r.guard_level IN (1, 2, 3) THEN r.guard_level END) AS guard_level,
-                m.medal_ruid,
-                m.medal_room_id,
-                m.medal_name,
-                m.medal_level,
-                wm.worn_medal_ruid,
-                wm.worn_medal_name,
-                wm.worn_medal_level,
-                wm.worn_medal_guard_level
-            FROM resolved r
-            LEFT JOIN latest_medal m
-                ON r.session_key = m.session_key AND r.actor_key = m.actor_key
-            LEFT JOIN latest_worn_medal wm
-                ON r.session_key = wm.session_key AND r.actor_key = wm.actor_key
-            GROUP BY r.session_key, r.actor_key
-            """
+    all_sessions = {r[0] for r in wh.execute('SELECT session_key FROM dim_sessions')}
+    event_sessions = {
+        r[0]
+        for r in wh.execute(
+            'SELECT s.session_key FROM dim_sessions s '
+            'WHERE EXISTS(SELECT 1 FROM fact_events e WHERE e.session_key = s.session_key)'
         )
+    }
+    present_sessions = {r[0] for r in wh.execute('SELECT DISTINCT session_key FROM fact_session_presence')}
+    orphan_sessions = present_sessions - all_sessions
+
+    if force_full or delta is None:
+        dirty_all = all_sessions
+        target_sessions = sorted(event_sessions)
+        full_presence_replace = True
+    else:
+        dirty = (ingested_set | crc_updated_sessions | (event_sessions - present_sessions)) & all_sessions
+        touched_faces = set(delta.touched_faces)
+        if delta.changed_fchar_uids:
+            for chunk in _chunked(sorted(delta.changed_fchar_uids)):
+                ph = ','.join('?' for _ in chunk)
+                for (fsha,) in wh.execute(
+                    f'SELECT DISTINCT face_sha1 FROM dim_user_faces WHERE uid IN ({ph})',
+                    chunk,
+                ):
+                    touched_faces.add(fsha)
+        if delta.new_md5s:
+            for chunk in _chunked(sorted(delta.new_md5s)):
+                ph = ','.join('?' for _ in chunk)
+                for (skey,) in wh.execute(
+                    f'SELECT DISTINCT session_key FROM fact_events WHERE clue_md5 IN ({ph})',
+                    chunk,
+                ):
+                    dirty.add(skey)
+        if touched_faces:
+            for chunk in _chunked(sorted(touched_faces)):
+                ph = ','.join('?' for _ in chunk)
+                for (skey,) in wh.execute(
+                    f'SELECT DISTINCT session_key FROM fact_events WHERE clue_face_sha1 IN ({ph})',
+                    chunk,
+                ):
+                    dirty.add(skey)
+        dirty_all = dirty & all_sessions
+        target_sessions = sorted(dirty_all & event_sessions)
+        full_presence_replace = bool(event_sessions) and event_sessions.issubset(dirty_all)
+
+    insert_sql = """
+        INSERT INTO fact_session_presence (
+            session_key, actor_key, room_id, resolved_uid, first_event_ts, last_event_ts,
+            entry_count, danmaku_count, like_count, gift_event_count,
+            paid_milli_yuan, output_milli_yuan, max_wealth_level, guard_level,
+            medal_ruid, medal_room_id, medal_name, medal_level,
+            worn_medal_ruid, worn_medal_name, worn_medal_level, worn_medal_guard_level
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?
+        )
+    """
+    eff_workers = _resolve_worker_count(workers)
+    with wh:
+        if full_presence_replace:
+            wh.execute('DELETE FROM fact_session_presence')
+        else:
+            to_delete = sorted(orphan_sessions | dirty_all)
+            if to_delete:
+                wh.executemany(
+                    'DELETE FROM fact_session_presence WHERE session_key = ?',
+                    [(skey,) for skey in to_delete],
+                )
+        if target_sessions:
+            if eff_workers > 1 and len(target_sessions) >= 64 and warehouse_path is not None:
+                chunk_size = max(16, min(64, (len(target_sessions) + eff_workers * 4 - 1) // (eff_workers * 4)))
+                chunks = list(_chunked(target_sessions, chunk_size))
+                pool_size = min(eff_workers, len(chunks))
+                with ProcessPoolExecutor(
+                    max_workers=pool_size,
+                    initializer=_init_presence_worker,
+                    initargs=(str(warehouse_path.resolve()),),
+                ) as pool:
+                    for rows_batch in _bounded_pool_map(pool, _presence_worker_chunk, chunks, pool_size * 2):
+                        if rows_batch:
+                            wh.executemany(insert_sql, rows_batch)
+            else:
+                for chunk in _chunked(target_sessions, 64):
+                    rows_batch = _aggregate_presence_for_sessions(
+                        wh, chunk, md5_to_uid, uid_crc_fchar, unique_face,
+                    )
+                    if rows_batch:
+                        wh.executemany(insert_sql, rows_batch)
+        wh.execute("DELETE FROM meta_sync_state WHERE key = 'resolution_dirty'")
 
     presence_rows = wh.execute('SELECT COUNT(*) FROM fact_session_presence').fetchone()[0]
     return {
@@ -1653,6 +2182,7 @@ def _resolve_danmaku_crc32_and_presence(wh: sqlite3.Connection) -> dict[str, int
         'resolved_danmaku_groups': resolved_groups,
         'ambiguous_danmaku_groups': ambiguous_groups,
         'presence_rows': presence_rows,
+        'rebuilt_presence_sessions': len(target_sessions),
     }
 
 
@@ -1978,6 +2508,9 @@ def _reconcile_rooms_and_metadata(
                     )
                 updated_sessions += cur.rowcount
 
+        if merged_alias_rooms > 0:
+            _mark_resolution_dirty(wh)
+
     return {
         'merged_alias_rooms': merged_alias_rooms,
         'updated_rooms': updated_rooms,
@@ -1991,18 +2524,21 @@ def sync_warehouse(
     session_roots: list[Path] | None = None,
     reingest: set[str] | None = None,
     room_registries: Iterable[Path] | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """执行增量源库扫描、已完成场次标准化入库与跨房身份双向消解。"""
     started = time.monotonic()
     reingest_set = set(reingest or ())
     reingest_all = '*' in reingest_set
     registry = load_room_registries(room_registries)
+    eff_workers = _resolve_worker_count(workers)
 
     # 打开数仓前先校验全部显式源库及场次引用的源库，严防误写任何源 monitor.sqlite3
     session_dbs = collect_session_databases(session_roots or [])
     assert_distinct_warehouse_path(warehouse_path, [*(p for _, p in sources), *session_dbs])
 
     source_by_db = {db_path.resolve(): name for name, db_path in sources}
+    delta = _DictionaryDelta()
 
     with open_warehouse(warehouse_path) as wh:
         existing_cursor_dbs = [
@@ -2010,9 +2546,12 @@ def sync_warehouse(
         ]
         assert_distinct_warehouse_path(warehouse_path, existing_cursor_dbs)
 
+        was_resolution_dirty = bool(
+            wh.execute("SELECT 1 FROM meta_sync_state WHERE key = 'resolution_dirty'").fetchone()
+        )
         source_reports = []
         for name, db_path in sources:
-            source_reports.append(_scan_single_source(wh, name, db_path, registry=registry))
+            source_reports.append(_scan_single_source(wh, name, db_path, registry=registry, delta=delta))
 
         session_stats = {
             'ingested': 0,
@@ -2027,32 +2566,92 @@ def sync_warehouse(
             'ingested_cohost_intervals': 0,
         }
         ingested_session_keys: list[str] = []
+
+        def _record_session_result(res: dict[str, Any]) -> None:
+            status = res['status']
+            session_stats[status] = session_stats.get(status, 0) + 1
+            if status == 'refreshed_talk_transcript':
+                session_stats['refreshed_talk_rows'] += res['transcripts']
+            elif status == 'ingested':
+                ingested_session_keys.append(res['session_key'])
+                session_stats['ingested_transcripts'] += res['transcripts']
+                session_stats['ingested_events'] += res['events']
+                session_stats['ingested_room_metric_rows'] += res['room_metric_rows']
+                session_stats['ingested_cohost_intervals'] += res['cohost_intervals']
+
+        def _flush_pending_batch(specs: list[dict[str, Any]]) -> None:
+            if not specs:
+                return
+            if eff_workers > 1 and len(specs) >= 4:
+                pool_size = min(eff_workers, len(specs))
+                with ProcessPoolExecutor(max_workers=pool_size) as pool:
+                    extracted_iter = _bounded_pool_map(pool, _extract_session_work_item, specs, pool_size * 2)
+                    for spec, extracted in zip(specs, extracted_iter):
+                        _record_session_result(
+                            _commit_extracted_session(wh, spec, extracted, registry=registry, delta=delta)
+                        )
+            else:
+                for spec in specs:
+                    extracted = _extract_session_work_item(spec)
+                    _record_session_result(
+                        _commit_extracted_session(wh, spec, extracted, registry=registry, delta=delta)
+                    )
+
+        pending_specs: list[dict[str, Any]] = []
+        planned_keys: set[str] = set()
         for root in session_roots or []:
             root_path = Path(root)
             for entry in sorted(root_path.iterdir()):
                 if entry.is_symlink() or not entry.is_dir():
                     continue
                 force = reingest_all or (entry.name in reingest_set)
-                if not force and (entry / 'config.json').is_file():
+                entry_wf_key: str | None = None
+                if (entry / 'config.json').is_file():
                     try:
                         cfg_raw = json.loads((entry / 'config.json').read_text())
-                        if isinstance(cfg_raw.get('workflow_key'), str) and cfg_raw['workflow_key'] in reingest_set:
-                            force = True
+                        if isinstance(cfg_raw.get('workflow_key'), str) and cfg_raw['workflow_key'].strip():
+                            entry_wf_key = cfg_raw['workflow_key'].strip()
+                            if entry_wf_key in reingest_set:
+                                force = True
                     except Exception:
                         pass
-                res = _ingest_completed_session(
-                    wh, warehouse_path, entry, source_by_db, force_reingest=force, registry=registry
+                # 保持原串行顺序语义：若同一 workflow_key 再次出现，先提交已排队批次再按最新库态重规划。
+                if entry_wf_key and entry_wf_key in planned_keys:
+                    _flush_pending_batch(pending_specs)
+                    pending_specs.clear()
+                    planned_keys.clear()
+                quick_res, spec = _plan_session_ingest(
+                    wh, warehouse_path, entry, source_by_db, force_reingest=force,
+                    registry=registry, defer_talk_refresh=bool(pending_specs),
                 )
-                status = res['status']
-                session_stats[status] = session_stats.get(status, 0) + 1
-                if status == 'refreshed_talk_transcript':
-                    session_stats['refreshed_talk_rows'] += res['transcripts']
-                if status == 'ingested':
-                    ingested_session_keys.append(res['session_key'])
-                    session_stats['ingested_transcripts'] += res['transcripts']
-                    session_stats['ingested_events'] += res['events']
-                    session_stats['ingested_room_metric_rows'] += res['room_metric_rows']
-                    session_stats['ingested_cohost_intervals'] += res['cohost_intervals']
+                if quick_res is not None and quick_res.get('status') == '_defer_talk_refresh':
+                    _flush_pending_batch(pending_specs)
+                    pending_specs.clear()
+                    planned_keys.clear()
+                    quick_res, spec = _plan_session_ingest(
+                        wh, warehouse_path, entry, source_by_db, force_reingest=force,
+                        registry=registry, defer_talk_refresh=False,
+                    )
+                if quick_res is not None:
+                    # 快速转写刷新（refreshed_talk_transcript）依赖前序已入库场次及原顺序
+                    _record_session_result(quick_res)
+                elif spec is not None:
+                    if spec['skey'] in planned_keys:
+                        _flush_pending_batch(pending_specs)
+                        pending_specs.clear()
+                        planned_keys.clear()
+                        quick_res2, spec2 = _plan_session_ingest(
+                            wh, warehouse_path, entry, source_by_db, force_reingest=force, registry=registry
+                        )
+                        if quick_res2 is not None:
+                            _record_session_result(quick_res2)
+                        elif spec2 is not None:
+                            pending_specs.append(spec2)
+                            planned_keys.add(spec2['skey'])
+                    else:
+                        pending_specs.append(spec)
+                        planned_keys.add(spec['skey'])
+        _flush_pending_batch(pending_specs)
 
         room_reconciliation = _reconcile_rooms_and_metadata(wh, registry=registry)
         if ingested_session_keys:
@@ -2067,38 +2666,66 @@ def sync_warehouse(
             _recompute_rooms_allows_ext_medal(wh, affected_rooms)
 
         any_growth = any(r['touched_users'] > 0 or r['touched_faces'] > 0 for r in source_reports)
-        presence_stale = wh.execute(
-            'SELECT ('
-            '  EXISTS('
-            '    SELECT 1 FROM v_resolved_events r '
-            '    LEFT JOIN fact_session_presence p '
-            '      ON r.session_key = p.session_key AND r.actor_key = p.actor_key '
-            '    WHERE p.actor_key IS NULL LIMIT 1'
-            '  ) OR EXISTS('
-            '    SELECT 1 FROM fact_session_presence p '
-            '    LEFT JOIN v_resolved_events r '
-            '      ON p.session_key = r.session_key AND p.actor_key = r.actor_key '
-            '    WHERE r.actor_key IS NULL LIMIT 1'
-            '  )'
-            ')'
-        ).fetchone()[0]
-        unindexed_danmaku = wh.execute(
-            'SELECT EXISTS('
-            '  SELECT 1 FROM fact_events e '
-            '  JOIN dim_users u ON u.uid_crc32 = e.clue_crc32 AND u.first_char = e.clue_first_char '
-            '  WHERE e.kind = \'danmaku\' AND e.is_mystery = 0 AND e.raw_uid IS NULL '
-            '    AND e.resolved_crc32_uid IS NULL AND e.crc32_status IS NULL LIMIT 1'
-            ')'
-        ).fetchone()[0]
-        if (
-            any_growth
+        missing_presence = bool(
+            wh.execute(
+                'SELECT EXISTS('
+                '  SELECT 1 FROM dim_sessions s '
+                '  WHERE EXISTS(SELECT 1 FROM fact_events e WHERE e.session_key = s.session_key) '
+                '    AND NOT EXISTS(SELECT 1 FROM fact_session_presence p WHERE p.session_key = s.session_key)'
+                ')'
+            ).fetchone()[0]
+        )
+        need_resolve = (
+            was_resolution_dirty
+            or any_growth
             or session_stats['ingested'] > 0
             or room_reconciliation['merged_alias_rooms'] > 0
             or bool(reingest_set)
-            or presence_stale
-            or unindexed_danmaku
-        ):
-            resolution = _resolve_danmaku_crc32_and_presence(wh)
+            or missing_presence
+        )
+        force_full_resolve = (
+            was_resolution_dirty
+            or room_reconciliation['merged_alias_rooms'] > 0
+            or reingest_all
+        )
+        if not need_resolve:
+            # 仅在完全无新增/重入时才做带外篡改兜底校验，避免在已知需重建时重复全表反连接。
+            presence_stale = wh.execute(
+                'SELECT ('
+                '  EXISTS('
+                '    SELECT 1 FROM v_resolved_events r '
+                '    LEFT JOIN fact_session_presence p '
+                '      ON r.session_key = p.session_key AND r.actor_key = p.actor_key '
+                '    WHERE p.actor_key IS NULL LIMIT 1'
+                '  ) OR EXISTS('
+                '    SELECT 1 FROM fact_session_presence p '
+                '    LEFT JOIN v_resolved_events r '
+                '      ON p.session_key = r.session_key AND p.actor_key = r.actor_key '
+                '    WHERE r.actor_key IS NULL LIMIT 1'
+                '  )'
+                ')'
+            ).fetchone()[0]
+            unindexed_danmaku = wh.execute(
+                'SELECT EXISTS('
+                '  SELECT 1 FROM fact_events e '
+                '  JOIN dim_users u ON u.uid_crc32 = e.clue_crc32 AND u.first_char = e.clue_first_char '
+                '  WHERE e.kind = \'danmaku\' AND e.is_mystery = 0 AND e.raw_uid IS NULL '
+                '    AND e.resolved_crc32_uid IS NULL AND e.crc32_status IS NULL LIMIT 1'
+                ')'
+            ).fetchone()[0]
+            if presence_stale or unindexed_danmaku:
+                need_resolve = True
+                force_full_resolve = True
+
+        if need_resolve:
+            resolution = _resolve_danmaku_crc32_and_presence(
+                wh,
+                warehouse_path=warehouse_path,
+                delta=delta,
+                ingested_session_keys=ingested_session_keys,
+                force_full=force_full_resolve,
+                workers=eff_workers,
+            )
         else:
             presence_count = wh.execute('SELECT COUNT(*) FROM fact_session_presence').fetchone()[0]
             resolution = {
@@ -2106,6 +2733,7 @@ def sync_warehouse(
                 'resolved_danmaku_groups': 0,
                 'ambiguous_danmaku_groups': 0,
                 'presence_rows': presence_count,
+                'rebuilt_presence_sessions': 0,
             }
 
         known_uids = wh.execute('SELECT COUNT(*) FROM dim_users').fetchone()[0]
@@ -2311,6 +2939,8 @@ def configure_parser(commands) -> argparse.ArgumentParser:
                       help='只读外部房间台账 JSON（含赛道分类 track_category 与短/长房号映射），可重复指定')
     sync.add_argument('--reingest', action='append', default=[],
                       help='强制事务重入指定 session_key（传 * 重入全部已完成场次）')
+    sync.add_argument('--workers', type=int, default=0,
+                      help='并行解码与 presence 聚合进程数（0 表示自动按 CPU 核心数选择，1 为串行）')
 
     backfill = sub.add_parser('backfill-pages', help='差量回填本地已完成匿名场次看板的送礼身份与去重人数')
     backfill.add_argument('--warehouse', type=Path, required=True, help='本地数仓 SQLite 路径')
@@ -2344,6 +2974,7 @@ def main(args) -> int:
                 session_roots=args.session_root,
                 reingest=set(args.reingest or ()),
                 room_registries=args.room_registry,
+                workers=args.workers,
             )
         elif args.warehouse_command == 'backfill-pages':
             from .warehouse_backfill import backfill_local_pages

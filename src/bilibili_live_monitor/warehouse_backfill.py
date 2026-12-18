@@ -30,6 +30,8 @@ except ImportError:  # pragma: no cover - 环境未装 orjson 时退回标准库
 from .activity_summary import gift_observations, summarize_gifters
 from .gift_identity_overrides import apply_gift_identity_overrides
 from .gift_value import gift_text, value_fields
+from .interactive_gifts import COMMAND as INTERACTIVE_GIFT_COMMAND
+from .interactive_gifts import interactive_gift_rows
 from .live_share import atomic_json
 from .live_share_control import load_config, state_at_cutoff
 from .live_share_control import verify_snapshot as _native_verify_snapshot
@@ -114,13 +116,15 @@ def _blind_box_assignments(wh, db, config, cutoff, *, prefilter=False):
     # 没有推断候选时不展开需要全局头像聚合的视图。
     if prefilter and not wh.execute('''
         SELECT 1 FROM fact_events JOIN dim_sessions USING(session_key)
-        WHERE session_key=? AND source_db_path=? AND inference_method='blind_box_rank_window'
+        WHERE session_key=? AND source_db_path=?
+          AND inference_method IN ('blind_box_rank_window', 'blind_box_rank_medal')
           AND inferred_uid IS NOT NULL LIMIT 1
     ''', scope).fetchone():
         return {}
     rows = wh.execute('''
         SELECT source_ref, resolved_uid, start_ts, cutoff_ts FROM v_resolved_events JOIN dim_sessions USING(session_key)
-        WHERE session_key=? AND source_db_path=? AND resolution_basis='blind_box_rank_window'
+        WHERE session_key=? AND source_db_path=?
+          AND resolution_basis IN ('blind_box_rank_window', 'blind_box_rank_medal')
     ''', scope).fetchall()
     if not rows:
         return {}
@@ -549,7 +553,8 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
 
 
 _GIFT_RAW_COMMANDS = ('COMBO_SEND', 'ONLINE_RANK_V3', 'SEND_GIFT', 'SEND_GIFT_V2',
-                      'GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2')
+                      'GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2',
+                      INTERACTIVE_GIFT_COMMAND)
 _EVIDENCE_MIN_RAW = 20_000
 
 
@@ -565,6 +570,13 @@ class _SummaryInput:
         probe = self._rows('timeline', 'at_utc', 'kind', " AND kind='gift'", bounded=True, payload="''", ordered=False)
         with closing(probe):
             self.has_gift = next(probe, None) is not None
+        if not self.has_gift:
+            raw_probe = self._rows(
+                'raw_events', 'received_utc', 'command',
+                f" AND command='{INTERACTIVE_GIFT_COMMAND}'", bounded=True, payload="''", ordered=False,
+            )
+            with closing(raw_probe):
+                self.has_gift = next(raw_probe, None) is not None
 
     def _rows(self, table, at, field, extra='', *, bounded, payload='data', ordered=True):
         if table not in self.tables:
@@ -628,7 +640,13 @@ class _SummaryInput:
         source: dict[str, list] = {'raw': [], 'items': [], 'segments': []}
         for group in ('raw', 'items'):
             for ident, at_val, kind, payload_bytes in sorted(collected[group]):
-                data = json_loads(payload_bytes)
+                if group == 'raw' and kind == INTERACTIVE_GIFT_COMMAND:
+                    try:
+                        data = json_loads(payload_bytes)
+                    except (ValueError, TypeError):
+                        data = {}
+                else:
+                    data = json_loads(payload_bytes)
                 if group == 'raw':
                     source[group].append((at_val, kind, data))
                 else:
@@ -636,6 +654,7 @@ class _SummaryInput:
                     if kind == 'gift' and isinstance(data.get('gift'), dict):
                         data['text'] = gift_text(data['gift'], data.get('text', ''))
                     source[group].append((kind, at_val, data))
+        source['items'].extend(interactive_gift_rows(source['raw'], source['items'], self.params[0]))
         return result.hexdigest(), source
 
 
@@ -813,14 +832,25 @@ def _process_single_session(
         locked_gift_summary, locked_activity_summary = _recompute_summaries(locked_snapshot, resolved, cutoff)
         expected_count = (locked_snapshot.get('session_summary') or {}).get('gift_count')
         actual_count = sum(row['gift_count'] for row in locked_gift_summary)
+        interactive_count = sum(
+            int(item['gift'].get('num', 1) or 0)
+            for kind, _, item in source['items']
+            if kind == 'gift' and isinstance(item.get('gift'), dict)
+            and item['gift'].get('event_type') == INTERACTIVE_GIFT_COMMAND
+        )
         if expected_count is not None and actual_count != expected_count:
+            if interactive_count and actual_count - interactive_count == expected_count:
+                return {'status': 'skipped_accounting_mismatch', 'recomputed': True}
             raise ValueError(f'回填后礼物件数不守恒：期望 {expected_count}，实际 {actual_count}')
         # 旧页若需改金额，应重建整场快照；身份回填不能只改明细、留下旧曲线和总额。
-        if any(item.get('gift', {}).get('guard_order_total_milli') is not None
-               for _, _, item in source['items']):
+        if interactive_count or any(
+            isinstance(item.get('gift'), dict) and item['gift'].get('guard_order_total_milli') is not None
+            for _, _, item in source['items']
+        ):
             previous = locked_snapshot.get('gift_summary', [])
-            if round(sum(row.get('value_yuan', 0) for row in previous), 3) != round(
-                    sum(row.get('value_yuan', 0) for row in locked_gift_summary), 3):
+            if (sum(row.get('gift_count', 0) for row in previous) != actual_count
+                    or round(sum(row.get('value_yuan', 0) for row in previous), 3) != round(
+                        sum(row.get('value_yuan', 0) for row in locked_gift_summary), 3)):
                 return {'status': 'skipped_accounting_mismatch', 'recomputed': True}
 
         def remember(expected_files):

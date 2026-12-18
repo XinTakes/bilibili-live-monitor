@@ -1,6 +1,6 @@
 # 数据库解析与口径防坑指南
 
-本文档面向读取 `live_warehouse.sqlite3` 或 `monitor.sqlite3` 的分析脚本与 AI 操作者，定义双库职责边界、核心表与原始报文路径、八类常见口径误判及标准只读 SQL 模板。文中路径 `/PRIVATE/...`、房间号 `123456` / `654321` 与 UID `880001` 均为虚构示例。
+本文档面向读取 `live_warehouse.sqlite3` 或 `monitor.sqlite3` 的分析脚本与 AI 操作者，定义双库职责边界、核心表与原始报文路径、十类常见口径误判及标准只读 SQL 模板。文中路径 `/PRIVATE/...`、房间号 `123456` / `654321`、UID `880001` 与日期 `2026-01-01` 均为虚构示例。
 
 ## 一、双库定位与优先查询原则
 
@@ -30,7 +30,7 @@
   - 付费与内容载荷：`paid_milli_yuan`（消费者实付千分元；银瓜子恒为 `0`，盲盒取原盒投入价×数量，大航海优先取 `USER_TOAST_MSG_V2` 实付折扣价）、`output_milli_yuan`（开出或展示面值千分元，对齐 `gift-output-v1`）、`coin_type`（`'gold'` / `'silver'`）、`gift_id`、`gift_name`、`blind_orig_name`、`quantity`、`content_text`（弹幕正文或 SC 留言）、`source_ref`（如 `raw:1024:0`）。
 - **`dim_users` 与 `v_unique_face_uid`（全局跨房用户字典）**
   - `dim_users`：`uid`（主键）、`uid_md5`、`uid_crc32`、`latest_uname`、`first_char`、`max_wealth_level`（跨房历史最高荣耀等级）、`first_seen_ts`、`last_seen_ts`。
-  - `dim_rooms`：`room_id`（规范长房号主键）、`anchor_uid`（本房主播 UID）、`short_room_id`（B 站靓号短房号，无短号时为 `NULL`）、`room_label`（主播名称）、`track_category`（赛道分类，如 `'virtual_music'` / `'virtual_gaming'` / `'virtual_talk'`，未分类为 `NULL`）、`allows_ext_medal`（`1`=公屏非礼物互动 `danmaku`/`entry`/`like` 实测允许展示外房粉丝牌，`0`=服务端仅展示本房牌或未观测到外房牌）。
+  - `dim_rooms`：`room_id`（规范长房号主键）、`anchor_uid`（本房主播 UID）、`short_room_id`（B 站靓号短房号，无短号时为 `NULL`）、`room_label`（主播名称）、`track_category`（赛道分类，如 `'virtual_music'` / `'virtual_gaming'` / `'virtual_talk'`，未分类为 `NULL`）、`allows_ext_medal`（`1`=公屏非礼物互动 `danmaku`/`entry`/`like` 实测允许展示外房粉丝牌，`0`=服务端仅展示本房牌或未观测到外房牌）、`first_seen_ts` / `last_seen_ts`（该房间首次/最近入库时间，UTC 秒）。
   - `v_unique_face_uid`：从 `dim_user_faces` 聚合筛出全局仅绑定唯一 1 个 `uid` 的 `face_sha1`。
 - **`fact_transcripts`（终审语音与演唱分段表）**
   - 主键 `(session_key, seq)`；`start_ts`、`end_ts`（UTC 秒）；`activity_label`（`'singing'` / `'speaking'` / `'mixed'` / `'unknown'`）；`music_source`（`'probable_live'` 现场演唱 / `'recording'` 播放录音 / `'uncertain'` / `'none'`）；`song_title`（已核验曲名）；`text`（优先取音乐或杂谈终审精修后的 `corrected_text`）。
@@ -70,7 +70,7 @@
 - **`LIKE_INFO_V3_CLICK`（JSON `data`）**
   - 未登录态下仍下发明文 `data.uid`、`data.uname`、`data.uinfo`（`uid`、`base.name`、`base.face`、`wealth.level`、`medal`、`guard.level`）与 `data.fans_medal`。
 
-## 三、八大必防数据解释陷阱
+## 三、十大必防数据解释陷阱
 
 ### 陷阱 1：闭外牌房的双灯牌口径、换牌误判与旧版 `OuterMedal` 错位
 直播间存在「仅展示本房勋章（闭外牌）」与「允许展示外房勋章（开外牌）」两种服务端策略，且不同事件类型表现不同：
@@ -78,6 +78,7 @@
 2. **严禁把房间策略差误判为「换牌子」**：同一观众同一天在闭外牌房显示本房牌、在开外牌房或 `worn_medal_*` 显示外房牌，只代表两个房间的展示规则不同，**完全不能证明他换过或切回过灯牌**。要证明观众主动换牌，必须比较同一开外牌房（或同口径 `worn_medal_ruid`）前后两个时间点的变化。
 3. **本房大航海 vs 佩戴牌归属主播的大航海**：`medal.guard_level` 与 `worn_medal_guard_level` 标识的是**该勋章归属主播**的大航海身份，不能在跨房时直接当成本房总督/提督/舰长。
 4. **旧版数仓（`extractor_version <= 2`）兼容防坑**：尚未重入到 v3 的历史场次存在两类旧解析缺陷——(a) `WareGift.OuterMedal` 曾把 `field 11`（`is_lighted`）误解为 `guard_level`、把 `field 12`（`guard_level`）误解为 `anchor_roomid`，导致未上舰的亮牌送礼人出现假 `guard_level = 1`（假总督）且 `medal_room_id` 出现 `'1'/'2'/'3'`；(b) `dim_rooms.allows_ext_medal` 曾受 `gift` 事件污染而对所有收过礼的房间虚高为 `1`。查询未重入的旧库时，务必按范式 4 用 `kind IN ('danmaku', 'entry')` 实测房间是否真开外牌，核验总督/提督身份以 `danmaku`、`entry`、`guard` 购买或舰队快照交叉印证；且当房间为闭外牌时，严禁把 `medal_ruid IS NULL` 判读为专一单推人。
+5. **严禁把 `danmaku` / `entry` 行的 `guard_level` 误归给同行展示的外房 `medal_name`**：`fact_events.guard_level` 恒为**当前房间**的大航海等级，而 `worn_medal_guard_level` 仅在礼物事件（`SEND_GIFT_V2` / `SEND_GIFT` 外层 `medal_info`）落列，`danmaku` / `entry` 不回填 `worn_medal_*`（以免在闭外牌房污染全站佩戴口径）。因此，在开外牌房看到某观众发弹幕时 `medal_name = '示例外牌'` 且 `guard_level = 1`，只说明他在**当前房间**是总督，绝不代表他在那个外房也是总督；核验外房勋章对应的大航海档位，必须查询该观众的礼物行 `worn_medal_guard_level`，或回查源库 `raw_events` 中 `DANMU_MSG` 的 `info[3][10]`。
 
 ### 陷阱 2：短房号与规范长房号不一致
 老号段直播间的采集配置键 `room_id` 常为页面短号（如 `123456`），而粉丝勋章 `anchor_roomid` 与 `PK_INFO.data.members[].room_id` 返回平台规范长房号（如 `12345600`）。判断观众是否佩戴本房勋章时，严禁直接用 `medal_room_id = room_id` 比对，一律比对勋章归属主播 UID：`medal_ruid = dim_rooms.anchor_uid`。
@@ -94,13 +95,22 @@
 ### 陷阱 6：成对广播重复记账
 原始 `raw_events` 中，连击送礼会同时收到逐次原子 `SEND_GIFT`/`SEND_GIFT_V2` 与累计汇总 `COMBO_SEND`；开通或续费大航海会成对收到 `GUARD_BUY`（固定原价，如舰长 `198000` 千分元）与 `USER_TOAST_MSG`/`USER_TOAST_MSG_V2`（含续费实付价，如 `138000` 千分元）。直接对 `raw_events` 求和会导致礼物件数与流水翻倍，统计送礼次数、人数与金额必须查询已完成订单级去重与实付对齐的 `fact_events` / `v_resolved_events`。
 
-### 陷阱 7：公共装扮头像与多人撞图
-`/bfs/garb/` 官方装扮头像、`/bfs/baselabs/` 装扮图、`noface` 默认灰头以及热门动漫网图会被多名无关观众同时使用。严禁直接拿原始头像 URL 做 1:1 身份合并；基于头像认领 UID 必须走已剔除公共前缀且满足全局唯一约束（`COUNT(DISTINCT uid) = 1`）的 `v_unique_face_uid`，未解出事件按 `clue_face_sha1` 做同场盲盒与弹幕探索关联时也须排除 `dim_user_faces` 中已知多人共用的哈希。
+### 陷阱 7：公共装扮头像与多人撞图（严禁手工无过滤关联 `dim_user_faces`）
+`/bfs/garb/` 官方装扮头像、`/bfs/baselabs/` 装扮图、`noface` 默认灰头以及热门动漫网图会被多名无关观众同时使用（大库中单个默认/热门共用头像哈希常被数百名 UID 共用）。数仓内置的 `v_unique_face_uid` 已对全局唯一性加锁，但**手工编写 ad-hoc SQL 查单人跨房记录时，严禁直接写 `clue_face_sha1 IN (SELECT face_sha1 FROM dim_user_faces WHERE uid = ?)`**——一旦目标账号历史上曾使用默认或热门共用头像，该写法会把数百名无关用户的进房、弹幕与付费全部错挂到目标账号头上（也不可简单在 `WHERE uid = ?` 之后追加 `HAVING COUNT(DISTINCT uid) = 1`，因为 `WHERE` 会先于 `GROUP BY` 生效，导致共享哈希被误判为唯一）。任何基于头像的关联一律须优先读 `v_resolved_events`，若需手写 `clue_face_sha1` 条件，必须写为 `clue_face_sha1 IN (SELECT face_sha1 FROM v_unique_face_uid WHERE uid = ?)`（或先全局 `GROUP BY face_sha1 HAVING COUNT(DISTINCT uid) = 1 AND MIN(uid) = ?`）。
 
 ### 陷阱 8：接收时钟偏差、ASR 场次时间轴漂移与 PK/连麦多人混音边界
 1. **接收时钟偏差**：`time_source = 'received'` 的事件（如 `LIKE_INFO_V3_CLICK`、`ENTRY_EFFECT`）仅记录本机收到 WebSocket 帧的时刻，不可与 `time_source = 'event'` 的弹幕或礼物做亚秒级先后因果排序。
 2. **ASR 与弹幕的场次级时钟漂移**：离线分段转写在新版采集收尾中已对多段实时封口的首帧等待与中途卡顿自动用 `mtime_ns - duration_sec` 校准；但历史场次、单片段场次或经复制/恢复改写过 `mtime` 的场次仍可能相对实时弹幕出现数十秒至数分钟偏移。**做「主播刚说完 X → 观众发弹幕/送礼 Y」的精细因果归因前，仍建议先找 2–3 组明确的一问一答锚点核对本场 ASR 与弹幕的真实偏移量**，切忌直接按裸 `start_ts` 强行配对。
 3. **PK/连麦多人混音**：`fact_transcripts` 来自房间混流音频转写，不含全局说话人分离；凡落入 `fact_cohost_intervals` 中 `kind IN ('pk', 'pk_punish', 'voice_join')` 区间的转写文本，均可能混有对手主播或连麦观众的说话声，分析主播个人话术时必须联表识别并标注多说话人窗口。
+
+### 陷阱 9：单房大航海 Top-N 抽样偏差（纯按出勤排序遗漏低频大 R）
+从舰队快照（`guard_snapshots`）或 `fact_session_presence` 抽取某主播的核心付费粉丝群时，仅按出勤场次或弹幕条数排序取 Top-N，会系统性漏掉「出勤场次不多但场均重氪、或高档位（总督/提督）」的低频大户，进而得出「某某是房内唯一外部提督」「全房缺少万元级大 R」等错误结论。盘点或抽样单房高价值观众时，必须至少取 **高档位大航海（总督/提督全量）∪ 实付金额 Top-N ∪ 出勤场次 Top-N** 的并集。
+
+### 陷阱 10：用荣耀等级 `WL` 反推监控覆盖率与平台活动榜（战力值/积分）对账的三类错位
+使用 `wealth_level` 升级轨迹反推单个大 R 的全站真实支出与本地监控覆盖率，或与平台大型活动榜单（如年度赛骑士榜/战力值）交叉验证时，必须防范三类口径错位：
+1. **先核对房间入监控起点（`dim_rooms.first_seen_ts`）**：当大 R 的 `WL` 跨度对应成本远高于数仓实付时，优先核查其主力消费房间何时才加入监控。监控入库前的历史爬坡（空窗期欠账）与入库后仍存在的漏采是完全不同的覆盖率结论，不可把前者直接判成「该观众在未知主战场消费」。
+2. **严格对齐北京时间起止窗口与对比基准**：跨 30 天的 `WL` 累计爬升支出不能直接与特定活动榜周期（例如某日午间 `12:00 BJT` 起算的活动统计窗）做裸值相减或等量比较；对比两位观众的消费量级时，也必须统一比较相同时间窗口的全站支出，不可把甲的「局部阶段升级支出」与乙的「整月总支出」混称同一量级。
+3. **活动榜「战力值/积分」≠ `10 分/元` 裸实付**：平台大型活动的个人贡献/骑士榜分值常叠加限定活动礼物倍率、大航海加权或特权任务加成（综合折算常显著高于 10 分/元），严禁简单除以 10 直接视作人民币实付金额；做覆盖率交叉验证时，须用同一精确起止窗口内已知高覆盖率基准账号实测「榜单分值 / 库内实付」折算比，再按同等折算区间反推目标观众的真实实付。
 
 ## 四、标准 SQL 查询范式示例
 
@@ -336,4 +346,63 @@ WHERE e.session_key IN (
   AND (e.medal_name IS NOT NULL OR e.worn_medal_name IS NOT NULL)
 GROUP BY bj_date, r.room_label, e.kind, e.medal_name, e.medal_level, e.worn_medal_name, e.worn_medal_level, e.worn_medal_guard_level
 ORDER BY bj_date, r.room_label, e.kind;
+```
+
+### 范式 5：安全拉取单观众精确 BJT 窗口跨房实付、按日 `WL` 爬升与房间入监控起点核验
+
+优先直接走 `v_resolved_events`（内置 `v_unique_face_uid` 唯一头像约束）；若需回查 `fact_events` 并补充 `clue_face_sha1`，务必只取 `v_unique_face_uid` 中的唯一哈希，且把本房 `guard_level` 与外房礼物 `worn_medal_guard_level` 严格分列：
+
+```sql
+-- 1) 精确对齐北京时间窗口（例：2026-01-01 12:00:00 BJT = 2026-01-01 04:00:00 UTC）按日统计单人实付与 WL 轨迹
+WITH target_uid(uid) AS (VALUES (880001)),
+safe_events AS (
+    SELECT e.*
+    FROM v_resolved_events e
+    JOIN target_uid t ON e.resolved_uid = t.uid
+    WHERE e.event_ts >= CAST(strftime('%s', '2026-01-01 04:00:00') AS INTEGER)
+)
+SELECT
+    strftime('%Y-%m-%d', e.event_ts + 28800, 'unixepoch') AS bj_date,
+    r.room_label,
+    strftime('%Y-%m-%d %H:%M', r.first_seen_ts + 28800, 'unixepoch') AS room_monitor_start_bjt,
+    ROUND(SUM(e.paid_milli_yuan) / 1000.0, 2) AS paid_yuan,
+    ROUND(SUM(e.output_milli_yuan) / 1000.0, 2) AS output_yuan,
+    MIN(CASE WHEN e.wealth_level > 0 THEN e.wealth_level END) AS min_wl,
+    MAX(CASE WHEN e.wealth_level > 0 THEN e.wealth_level END) AS max_wl,
+    MIN(CASE WHEN e.guard_level IN (1, 2, 3) THEN e.guard_level END) AS current_room_guard,
+    GROUP_CONCAT(DISTINCT CASE
+        WHEN e.kind = 'gift' AND e.worn_medal_name IS NOT NULL
+        THEN e.worn_medal_name || '(Lv' || COALESCE(e.worn_medal_level, 0) || ',GL=' || COALESCE(e.worn_medal_guard_level, 0) || ')'
+    END) AS gift_worn_medals
+FROM safe_events e
+LEFT JOIN dim_rooms r ON r.room_id = e.room_id
+GROUP BY bj_date, r.room_label, room_monitor_start_bjt
+ORDER BY bj_date, paid_yuan DESC;
+
+-- 2) 单房大航海抽样：按高档位（总督/提督）∪ 实付 Top-10 ∪ 出勤 Top-10 取并集，避免漏掉低频大 R
+WITH room_guards AS (
+    SELECT
+        p.resolved_uid,
+        MAX(u.latest_uname) AS latest_uname,
+        MIN(CASE WHEN p.guard_level IN (1, 2, 3) THEN p.guard_level END) AS best_guard_level,
+        COUNT(DISTINCT p.session_key) AS sessions_seen,
+        ROUND(SUM(p.paid_milli_yuan) / 1000.0, 2) AS room_paid_yuan
+    FROM fact_session_presence p
+    LEFT JOIN dim_users u ON u.uid = p.resolved_uid
+    WHERE p.room_id = '123456'
+      AND p.resolved_uid IS NOT NULL
+    GROUP BY p.resolved_uid
+    HAVING best_guard_level IN (1, 2, 3)
+),
+ranked AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (ORDER BY room_paid_yuan DESC) AS pay_rank,
+        ROW_NUMBER() OVER (ORDER BY sessions_seen DESC) AS attend_rank
+    FROM room_guards
+)
+SELECT resolved_uid, latest_uname, best_guard_level, sessions_seen, room_paid_yuan, pay_rank, attend_rank
+FROM ranked
+WHERE best_guard_level IN (1, 2) OR pay_rank <= 10 OR attend_rank <= 10
+ORDER BY best_guard_level ASC, room_paid_yuan DESC;
 ```
