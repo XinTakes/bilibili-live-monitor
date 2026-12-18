@@ -597,7 +597,22 @@ def extract_raw_gift_clues(
     named_ranks: list[tuple[float, dict[int, int], dict[int, str]]] = []
     all_gold_gift_times: list[tuple[int, float, int]] = []
     receipts: dict[int, float] = {}
-    other_paid_receipts: list[float] = []
+    other_paid_receipts: list[tuple[float, int | None, str | None]] = []
+    session_uid_names: dict[int, set[str]] = defaultdict(set)
+    session_room_badges: dict[int, set[tuple[int, int, int]]] = defaultdict(set)
+    session_worn_badges: dict[int, set[tuple[int, int, int]]] = defaultdict(set)
+
+    def _record_name(uid: int | None, name: str | None) -> None:
+        if session_bounds and uid and name and not is_masked_name(name):
+            session_uid_names[uid].add(name)
+
+    def _record_room_badge(uid: int | None, ruid: int | None, guard_lv: int | None, lv: int | None) -> None:
+        if session_bounds and uid and ruid and guard_lv in (1, 2) and (anchor_uid is None or ruid == anchor_uid):
+            session_room_badges[uid].add((ruid, guard_lv, lv or 0))
+
+    def _record_worn_badge(uid: int | None, ruid: int | None, guard_lv: int | None, lv: int | None) -> None:
+        if session_bounds and uid and ruid and guard_lv in (1, 2):
+            session_worn_badges[uid].add((ruid, guard_lv, lv or 0))
 
     for row in raw_rows:
         if len(row) == 4:
@@ -621,6 +636,15 @@ def extract_raw_gift_clues(
                 prev = combo_map.setdefault(combo_id, {})
                 if uid is not None:
                     prev['raw_uid'] = uid
+                    _record_name(uid, u_name)
+                    eff_cgl = _room_medal_guard(medal['medal_guard'], medal['medal_ruid'], anchor_uid)
+                    _record_room_badge(uid, medal['medal_ruid'], eff_cgl, medal['medal_level'])
+                    _record_worn_badge(
+                        uid,
+                        worn_medal['worn_medal_ruid'],
+                        worn_medal['worn_medal_guard_level'],
+                        worn_medal['worn_medal_level'],
+                    )
                 if c_md5:
                     prev['clue_md5'] = c_md5
                 face = None if mystery else (u_face or extract_face_sha1(data.get('face')))
@@ -667,6 +691,8 @@ def extract_raw_gift_clues(
                     if session_bounds and session_bounds[0] <= rec_ts <= session_bounds[1]:
                         names = {uid: name for uid, name, _, _ in identities if name and not is_masked_name(name)}
                         named_ranks.append((rec_ts, scores, names))
+                        for uid, name in names.items():
+                            _record_name(uid, name)
             except Exception:
                 continue
 
@@ -674,10 +700,10 @@ def extract_raw_gift_clues(
             try:
                 msg = _decode_pb(WareGift, data)
             except Exception:
-                other_paid_receipts.append(rec_ts)
+                other_paid_receipts.append((rec_ts, None, None))
                 continue
             if msg is None or not msg.items:
-                other_paid_receipts.append(rec_ts)
+                other_paid_receipts.append((rec_ts, None, None))
                 continue
             mystery = bool(msg.is_mystery or msg.sender.base.is_mystery)
             base_uid = None if mystery else pos_int(msg.sender.uid or msg.uid)
@@ -901,10 +927,51 @@ def extract_raw_gift_clues(
             by_fallback.append(clue)
 
         elif cmd in ('SEND_GIFT', 'SEND_GIFT_V2'):
-            other_paid_receipts.append(rec_ts)
+            other_paid_receipts.append((rec_ts, None, None))
 
         elif cmd in ('GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2') and isinstance(data, dict):
-            other_paid_receipts.append(rec_ts)
+            op_uid: int | None = None
+            op_name: str | None = None
+            op_mys = False
+            if cmd == 'USER_TOAST_MSG_V2':
+                op_uid, op_name, _, _, op_mys = _extract_uinfo_dict(data.get('sender_uinfo'))
+                ginfo = data.get('guard_info') if isinstance(data.get('guard_info'), dict) else {}
+                g_lv = valid_guard_level(ginfo.get('guard_level'))
+                if op_uid and not op_mys:
+                    _record_name(op_uid, op_name)
+                    m = _extract_medal_from_uinfo_and_fans(data.get('sender_uinfo'))
+                    eff_gl = g_lv or _room_medal_guard(m['medal_guard'], m['medal_ruid'], anchor_uid)
+                    _record_room_badge(op_uid, m['medal_ruid'], eff_gl, m['medal_level'])
+                    if g_lv in (1, 2) and anchor_uid is not None:
+                        _record_room_badge(op_uid, anchor_uid, g_lv, 0)
+                    _record_worn_badge(op_uid, m['medal_ruid'], m['medal_guard'], m['medal_level'])
+            elif cmd == 'GUARD_BUY':
+                op_uid = pos_int(data.get('uid'))
+                op_name = clean_uname(data.get('username'))
+                g_lv = valid_guard_level(data.get('guard_level'))
+                if op_uid:
+                    _record_name(op_uid, op_name)
+                    if g_lv in (1, 2) and anchor_uid is not None:
+                        _record_room_badge(op_uid, anchor_uid, g_lv, 0)
+            elif cmd == 'SUPER_CHAT_MESSAGE':
+                op_uid, op_name, _, _, op_mys = _extract_uinfo_dict(data.get('uinfo'))
+                op_uid = op_uid or pos_int(data.get('uid'))
+                ui = data.get('user_info') if isinstance(data.get('user_info'), dict) else {}
+                op_name = op_name or clean_uname(ui.get('uname'))
+                op_mys = op_mys or bool(data.get('is_mystery'))
+                if op_uid and not op_mys:
+                    _record_name(op_uid, op_name)
+                    m = _extract_medal_from_uinfo_and_fans(data.get('uinfo'), data.get('medal_info'))
+                    eff_gl = (
+                        valid_guard_level(ui.get('guard_level'))
+                        or _room_medal_guard(m['medal_guard'], m['medal_ruid'], anchor_uid)
+                    )
+                    _record_room_badge(op_uid, m['medal_ruid'], eff_gl, m['medal_level'])
+                    _record_worn_badge(op_uid, m['medal_ruid'], m['medal_guard'], m['medal_level'])
+                    wm = _extract_worn_medal_dict(data.get('medal_info'))
+                    _record_worn_badge(op_uid, wm['worn_medal_ruid'], wm['worn_medal_guard_level'], wm['worn_medal_level'])
+            op_fc = None if (op_mys or op_uid is None) else first_char(op_name)
+            other_paid_receipts.append((rec_ts, None if op_mys else op_uid, op_fc))
             if cmd == 'USER_TOAST_MSG_V2':
                 continue
             paid = nonneg_int(data.get('price')) or 0
@@ -914,9 +981,103 @@ def extract_raw_gift_clues(
             if paid > 0:
                 all_gold_gift_times.append((-1, ev_ts, paid))
 
+        elif session_bounds and cmd in ('ENTRY_EFFECT', 'ENTRY_EFFECT_MUST_RECEIVE', 'LIKE_INFO_V3_CLICK') and isinstance(data, dict):
+            u_uid, u_name, _, _, mys = _extract_uinfo_dict(data.get('uinfo'))
+            mys = mys or bool(data.get('is_mystery'))
+            u_uid = None if mys else (u_uid or pos_int(data.get('uid')))
+            if u_uid:
+                if not u_name:
+                    u_name = clean_uname(data.get('uname'))
+                if not u_name and cmd in ('ENTRY_EFFECT', 'ENTRY_EFFECT_MUST_RECEIVE'):
+                    cw = data.get('copy_writing') or data.get('copy_writing_v2')
+                    if isinstance(cw, str):
+                        m_cw = _COPY_NAME_RE.search(cw)
+                        if m_cw:
+                            u_name = clean_uname(m_cw.group(1))
+                _record_name(u_uid, u_name)
+                m = _extract_medal_from_uinfo_and_fans(data.get('uinfo'), data.get('fans_medal'))
+                uinfo_guard = (
+                    valid_guard_level(data['uinfo'].get('guard', {}).get('level'))
+                    if isinstance(data.get('uinfo'), dict) and isinstance(data['uinfo'].get('guard'), dict)
+                    else None
+                )
+                eff_gl = (
+                    valid_guard_level(data.get('privilege_type'))
+                    or uinfo_guard
+                    or _room_medal_guard(m['medal_guard'], m['medal_ruid'], anchor_uid)
+                )
+                _record_room_badge(u_uid, m['medal_ruid'], eff_gl, m['medal_level'])
+                _record_worn_badge(u_uid, m['medal_ruid'], m['medal_guard'], m['medal_level'])
+
+        elif session_bounds and cmd.startswith('DANMU_MSG'):
+            info = packet.get('info')
+            if not isinstance(info, list) or len(info) < 3:
+                continue
+            user_arr = info[2] if isinstance(info[2], list) else []
+            u15_user = _extract_danmaku_u15_user(info)
+            u_uid, u_name, _, _, u_mys = _extract_uinfo_dict(u15_user)
+            uid = None if u_mys else (pos_int(user_arr[0] if user_arr else 0) or u_uid)
+            if not uid:
+                continue
+            uname = clean_uname(user_arr[1] if len(user_arr) > 1 else None) or u_name
+            _record_name(uid, uname)
+            m_arr = info[3] if len(info) > 3 and isinstance(info[3], list) else []
+            u_medal = _extract_medal_from_uinfo_and_fans(u15_user)
+            m_lv = pos_int(m_arr[0]) if len(m_arr) >= 1 else u_medal['medal_level']
+            m_ruid = (pos_int(m_arr[12]) if len(m_arr) > 12 else None) or u_medal['medal_ruid']
+            m_gl = (valid_guard_level(m_arr[10]) if len(m_arr) > 10 else None) or u_medal['medal_guard']
+            room_gl = valid_guard_level(info[7]) if len(info) > 7 else None
+            eff_room_gl = room_gl or _room_medal_guard(m_gl, m_ruid, anchor_uid)
+            _record_room_badge(uid, m_ruid, eff_room_gl, m_lv)
+            _record_worn_badge(uid, m_ruid, m_gl, m_lv)
+
+        elif session_bounds and cmd == 'INTERACT_WORD_V2' and isinstance(data, dict) and isinstance(data.get('pb'), str):
+            try:
+                msg = _decode_pb(WareInteract, data)
+            except Exception:
+                continue
+            if msg is not None and not msg.uinfo.base.is_mystery:
+                u_uid = pos_int(msg.uinfo.uid or msg.uid)
+                u_name = clean_uname(msg.uinfo.base.name or msg.username)
+                if u_uid:
+                    _record_name(u_uid, u_name)
+                    mr = pos_int(msg.fans_medal.target_id or msg.uinfo.medal.ruid)
+                    ml = pos_int(msg.fans_medal.medal_level or msg.uinfo.medal.level)
+                    fm_gl = valid_guard_level(msg.fans_medal.guard_level)
+                    eff_gl = (
+                        valid_guard_level(msg.guard_type)
+                        or valid_guard_level(msg.uinfo.guard.level)
+                        or _room_medal_guard(fm_gl, mr, anchor_uid)
+                    )
+                    _record_room_badge(u_uid, mr, eff_gl, ml)
+                    _record_worn_badge(u_uid, mr, fm_gl, ml)
+
+    if session_bounds:
+        md5_to_uid = {uid_md5(u): u for u in session_uid_names}
+        for g in by_fallback:
+            if g['is_mystery']:
+                continue
+            firm_uid = g['raw_uid'] or (md5_to_uid.get(g['clue_md5']) if g['clue_md5'] else None)
+            if firm_uid:
+                _record_name(firm_uid, g['raw_uname'])
+                _record_room_badge(firm_uid, g['medal_ruid'], g['guard_level'], g['medal_level'])
+                _record_worn_badge(
+                    firm_uid, g['worn_medal_ruid'], g['worn_medal_guard_level'], g['worn_medal_level'],
+                )
+
     _apply_rank_delta_inference(by_fallback, rank_frames, all_gold_gift_times)
     if session_bounds:
-        _apply_blind_box_rank_windows(by_fallback, named_ranks, receipts, other_paid_receipts, session_bounds)
+        _apply_blind_box_rank_windows(
+            by_fallback,
+            named_ranks,
+            receipts,
+            other_paid_receipts,
+            session_bounds,
+            anchor_uid=anchor_uid,
+            session_uid_names=session_uid_names,
+            session_room_badges=session_room_badges,
+            session_worn_badges=session_worn_badges,
+        )
     return {'by_tid_batch': by_tid_batch, 'all_gifts': by_fallback, 'combo_map': combo_map}
 
 
@@ -982,10 +1143,15 @@ def _apply_blind_box_rank_windows(
     gifts: list[dict[str, Any]],
     ranks: list[tuple[float, dict[int, int], dict[int, str]]],
     receipts: dict[int, float],
-    other_paid: list[float],
+    other_paid: list[tuple[float, int | None, str | None]],
     bounds: tuple[float, float],
+    *,
+    anchor_uid: int | None = None,
+    session_uid_names: dict[int, set[str]] | None = None,
+    session_room_badges: dict[int, set[tuple[int, int, int]]] | None = None,
+    session_worn_badges: dict[int, set[tuple[int, int, int]]] | None = None,
 ) -> None:
-    """只认领同房同场、上下榜单帧能闭合的整段盲盒，金额字段保持原值。"""
+    """只认领同房同场、上下榜单帧能闭合（或高阶大航海徽章与榜单跳变双重印证）的整段盲盒，金额字段保持原值。"""
     if not ranks or not receipts:
         return
     packets: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -1001,6 +1167,14 @@ def _apply_blind_box_rank_windows(
         if len(mask) != 4 or mask[1:] != '***' or not (
             mask[0].isalnum() or (allow_symbol and mask[0] == '-')
         ) or any(
+            g['raw_uname'] != mask or g['is_mystery'] for g in items
+        ):
+            return None
+        return mask[0].casefold()
+
+    def any_mask_char(items: list[dict[str, Any]]) -> str | None:
+        mask = items[0]['raw_uname'] or ''
+        if len(mask) != 4 or mask[1:] != '***' or any(
             g['raw_uname'] != mask or g['is_mystery'] for g in items
         ):
             return None
@@ -1025,11 +1199,13 @@ def _apply_blind_box_rank_windows(
     ids = sorted(packets, key=lambda rid: (receipts[rid], rid))
     masks = {rid: packet_mask(packets[rid]) if bounds[0] <= receipts[rid] <= bounds[1] else None for rid in ids}
     prefixes = {rid: mask_prefix(packets[rid]) for rid in ids}
+    any_masks = {rid: any_mask_char(packets[rid]) for rid in ids}
     gift_times = [receipts[rid] for rid in ids]
-    others = sorted(other_paid)
+    other_paid_sorted = sorted(other_paid, key=lambda item: item[0])
+    other_times = [item[0] for item in other_paid_sorted]
     ranks.sort(key=lambda frame: frame[0])
     rank_times = [frame[0] for frame in ranks]
-    first_seen = {}
+    first_seen: dict[int, int] = {}
     for idx, (_, scores, _) in enumerate(ranks):
         for uid in scores:
             first_seen.setdefault(uid, idx)
@@ -1043,100 +1219,127 @@ def _apply_blind_box_rank_windows(
             groups.append([])
         groups[-1].append(rid)
 
+    # Pass 1: 精确榜单跳变闭合（兼容长连抽、广播到达乱序、非冲突竞争者与同人已知普通礼扣减）
     for mask, groups in by_mask.items():
         for group in groups:
             first, last = receipts[group[0]], receipts[group[-1]]
-            if last - first > 180:
+            if last - first > 600:
                 continue
             lo = bisect_left(rank_times, first - 3) - 1
-            if lo < 0 or first - rank_times[lo] > 60:
+            if lo < 0 or first - rank_times[lo] > 120:
                 continue
             before, old, old_names = ranks[lo]
             group_ids = set(group)
             points = sum(g['output_milli_yuan'] for rid in group for g in packets[rid]) // 100
-            arrivals = sorted((max(receipts[rid], g['event_ts']), g['output_milli_yuan'] // 100)
-                              for rid in group for g in packets[rid])
-            arrival_times = [t for t, _ in arrivals]
-            budgets = [0]
-            for _, value in arrivals:
-                budgets.append(budgets[-1] + value)
+            # 服务端按 event_ts 更新榜单，WebSocket 接收 SEND_GIFT_V2 可能略滞后于 ONLINE_RANK_V3；
+            # 过程上界预算按 min(receipt_ts, event_ts) 统计，避免 0.2s–1.6s 收包乱序误判超额。
+            base_arrivals = sorted(
+                (min(receipts[rid], g['event_ts']), g['output_milli_yuan'] // 100)
+                for rid in group for g in packets[rid]
+            )
+            base_arrival_times = [t for t, _ in base_arrivals]
+            base_budgets = [0]
+            for _, value in base_arrivals:
+                base_budgets.append(base_budgets[-1] + value)
             latest_event = max(g['event_ts'] for rid in group for g in packets[rid])
             after_lo = bisect_right(rank_times, max(last, latest_event))
             possible: set[int] = set()
+            possible_newcomer: set[int] = set()
             # A buyer can enter the visible board because of their first blind box.
             # Only infer a zero baseline if the first observed score accounts for the
             # gifts received by that frame and arrives with the first gift broadcast.
-            newcomers = {}
+            newcomers: dict[int, tuple[str, int]] = {}
             entry_hi = bisect_right(rank_times, first + 3)
             for idx in range(lo + 1, entry_hi):
                 t, scores, names = ranks[idx]
-                budget = budgets[bisect_right(arrival_times, t + 0.1)]
+                budget = base_budgets[bisect_right(base_arrival_times, t + 0.1)]
                 for uid in scores:
                     if (first_seen[uid] == idx and first - 0.1 <= t < last - 0.1
                             and 0 < budget < points and scores[uid] == budget
                             and names.get(uid, '').casefold().startswith(mask)):
                         newcomers[uid] = (names[uid], idx)
-            # The initial appearance already anchors newcomers to this group. Allow
-            # one minute for their final score to arrive, but keep the old window for existing buyers.
-            after_hi = bisect_right(rank_times, last + (60 if newcomers else 35))
+            after_hi = bisect_right(rank_times, last + 60)
             for after, scores, names in ranks[after_lo:after_hi]:
-                if bisect_left(others, before - 1) != bisect_right(others, after + 1):
+                op_slice = other_paid_sorted[
+                    bisect_left(other_times, before - 1):bisect_right(other_times, after + 1)
+                ]
+                if any(o_uid is None for _, o_uid, _ in op_slice):
                     break
                 nearby = ids[bisect_left(gift_times, before - 1):bisect_right(gift_times, after + 1)]
                 competitors = [rid for rid in nearby if rid not in group_ids]
-                if any(prefixes[rid] == mask or any(not g['face_known'] for g in packets[rid])
-                       for rid in competitors) or sum(
-                    g['output_milli_yuan'] for rid in competitors for g in packets[rid]
-                ) >= points * 100:
+                if any(
+                    any(not g['face_known'] or g['is_mystery'] for g in packets[rid])
+                    for rid in competitors
+                ):
                     break
-                opaque = [rid for rid in competitors if prefixes[rid] is None]
-                if opaque and (not newcomers or len(opaque) != 1
-                               or receipts[opaque[0]] >= first
-                               or mask_prefix(packets[opaque[0]], allow_symbol=True) != '-'):
-                    break
-                matches = {
-                    uid for uid, score in scores.items()
-                    if (uid in newcomers or (not opaque and uid in old and after <= last + 35))
-                    and score - old.get(uid, 0) == points
-                }
-                if len(matches) > 1:
-                    possible.clear()
-                    break
-                for uid in matches:
-                    if opaque:
-                        # 首次上榜帧若也记录了另一笔礼物的独立精确跳分，可排除该笔干扰。
-                        # 连字符只用于排除干扰，不作为认领目标的昵称证据。
-                        rid = opaque[0]
-                        if any(g['event_ts'] > first for g in packets[rid]):
+
+                frame_existing_matches: list[int] = []
+                # (a) 已在榜老候选：逐 UID 精确隔离非冲突竞争者，并允许扣除同人已知非盲盒金瓜子礼
+                for uid, score in scores.items():
+                    if uid not in old:
+                        continue
+                    if (not names.get(uid, '').casefold().startswith(mask)
+                            or not old_names.get(uid, '').casefold().startswith(mask)):
+                        continue
+                    if any(o_uid == uid or (o_fc and o_fc.casefold() == mask) for _, o_uid, o_fc in op_slice):
+                        continue
+                    u_md5 = uid_md5(uid)
+                    own_pts = 0
+                    own_arrivals: list[tuple[float, int]] = []
+                    blocked = False
+                    for rid in competitors:
+                        items = packets[rid]
+                        if all(g['coin_type'] != 'gold' for g in items):
                             continue
-                        _, entry_scores, entry_names = ranks[newcomers[uid][1]]
-                        value = sum(g['output_milli_yuan'] for g in packets[rid])
-                        competitor_ts = max(receipts[rid], *(g['event_ts'] for g in packets[rid]))
-                        if value <= 0 or sum(
-                            other != uid and other in old and entry_names.get(other, '').startswith('-')
-                            and (score - old[other]) * 100 == value
-                            and all(frame_scores.get(other, old[other]) == old[other]
-                                    for _, frame_scores, _ in ranks[
-                                        lo + 1:bisect_left(rank_times, competitor_ts - 0.1)
-                                    ])
-                            for other, score in entry_scores.items()
-                        ) != 1:
+                        if all((g['raw_uid'] == uid or g['clue_md5'] == u_md5) for g in items):
+                            if any(
+                                g['coin_type'] == 'gold' and (
+                                    g['is_blind_box'] or g['output_milli_yuan'] <= 0 or g['output_milli_yuan'] % 100
+                                    or not g['tid'] or tid_counts[(g['tid'], g['batch_index'])] != 1
+                                    or min(receipts[rid], g['event_ts']) < before + 0.1
+                                    or max(receipts[rid], g['event_ts']) > after - 0.1
+                                )
+                                for g in items
+                            ):
+                                blocked = True
+                                break
+                            for g in items:
+                                if g['coin_type'] != 'gold':
+                                    continue
+                                pts_g = g['output_milli_yuan'] // 100
+                                own_pts += pts_g
+                                own_arrivals.append((min(receipts[rid], g['event_ts']), pts_g))
                             continue
-                    baseline = old.get(uid, 0)
+                        proven_other = all(
+                            (g['raw_uid'] is not None and g['raw_uid'] != uid)
+                            or (g['clue_md5'] is not None and g['clue_md5'] != u_md5)
+                            for g in items
+                        )
+                        diff_mask = any_masks[rid] is not None and any_masks[rid] != mask
+                        if proven_other or diff_mask:
+                            continue
+                        blocked = True
+                        break
+                    if blocked:
+                        continue
+                    if score - old[uid] != points + own_pts:
+                        continue
+                    baseline = old[uid]
+                    all_arrivals = sorted(base_arrivals + own_arrivals) if own_arrivals else base_arrivals
+                    arr_times = [t for t, _ in all_arrivals]
+                    budgets = [0]
+                    for _, value in all_arrivals:
+                        budgets.append(budgets[-1] + value)
+                    earliest = min((t for t, _ in all_arrivals), default=first)
                     if any(frame[1].get(uid, baseline) != baseline
-                           for frame in ranks[lo + 1:bisect_left(rank_times, first - 0.1)]):
+                           for frame in ranks[lo + 1:bisect_left(rank_times, earliest - 0.1)]):
                         continue
                     samples = [frame[1][uid] for frame in ranks[lo:bisect_right(rank_times, after)] if uid in frame[1]]
                     if any(y < x for x, y in zip(samples, samples[1:])):
                         continue
-                    # 同毫秒广播可能先到榜单。只给极短收包乱序余量，尾帧仍须在最后一条礼物之后。
-                    if any(frame_scores[uid] - baseline > budgets[bisect_right(arrival_times, t + 0.1)]
+                    if any(frame_scores[uid] - baseline > budgets[bisect_right(arr_times, t + 0.5)]
                            for t, frame_scores, _ in ranks[lo:bisect_right(rank_times, after)]
                            if uid in frame_scores):
-                        continue
-                    previous_name = newcomers[uid][0] if uid in newcomers else old_names.get(uid, '')
-                    if (not names.get(uid, '').casefold().startswith(mask)
-                            or not previous_name.casefold().startswith(mask)):
                         continue
                     if any(
                         other != uid and value > old.get(other, 0)
@@ -1145,15 +1348,290 @@ def _apply_blind_box_rank_windows(
                         for other, value in frame_scores.items()
                     ):
                         continue
-                    possible.add(uid)
+                    frame_existing_matches.append(uid)
+
+                # (b) 首次上榜新候选（沿用原有严格规则，保持 blind_box_first_rank_window 语义不变）
+                frame_newcomer_matches: list[int] = []
+                if newcomers and not op_slice:
+                    comp_clean_for_newcomer = (
+                        not any(prefixes[rid] == mask for rid in competitors)
+                        and sum(g['output_milli_yuan'] for rid in competitors for g in packets[rid]) < points * 100
+                    )
+                    opaque = [rid for rid in competitors if prefixes[rid] is None]
+                    if comp_clean_for_newcomer and (
+                        not opaque
+                        or (len(opaque) == 1
+                            and receipts[opaque[0]] < first
+                            and mask_prefix(packets[opaque[0]], allow_symbol=True) == '-')
+                    ):
+                        for uid in newcomers:
+                            if uid not in scores or scores[uid] != points:
+                                continue
+                            if opaque:
+                                rid = opaque[0]
+                                if any(g['event_ts'] > first for g in packets[rid]):
+                                    continue
+                                _, entry_scores, entry_names = ranks[newcomers[uid][1]]
+                                value = sum(g['output_milli_yuan'] for g in packets[rid])
+                                competitor_ts = max(receipts[rid], *(g['event_ts'] for g in packets[rid]))
+                                if value <= 0 or sum(
+                                    other != uid and other in old and entry_names.get(other, '').startswith('-')
+                                    and (sc - old[other]) * 100 == value
+                                    and all(frame_scores.get(other, old[other]) == old[other]
+                                            for _, frame_scores, _ in ranks[
+                                                lo + 1:bisect_left(rank_times, competitor_ts - 0.1)
+                                            ])
+                                    for other, sc in entry_scores.items()
+                                ) != 1:
+                                    continue
+                            if any(frame[1].get(uid, 0) != 0
+                                   for frame in ranks[lo + 1:bisect_left(rank_times, first - 0.1)]):
+                                continue
+                            samples = [
+                                frame[1][uid] for frame in ranks[lo:bisect_right(rank_times, after)] if uid in frame[1]
+                            ]
+                            if any(y < x for x, y in zip(samples, samples[1:])):
+                                continue
+                            if any(frame_scores[uid] > base_budgets[bisect_right(base_arrival_times, t + 0.5)]
+                                   for t, frame_scores, _ in ranks[lo:bisect_right(rank_times, after)]
+                                   if uid in frame_scores):
+                                continue
+                            previous_name = newcomers[uid][0]
+                            if (not names.get(uid, '').casefold().startswith(mask)
+                                    or not previous_name.casefold().startswith(mask)):
+                                continue
+                            if any(
+                                other != uid and val > old.get(other, 0)
+                                and (frame_names.get(other, '') or old_names.get(other, '')).casefold().startswith(mask)
+                                for _, frame_scores, frame_names in ranks[lo + 1:bisect_right(rank_times, after)]
+                                for other, val in frame_scores.items()
+                            ):
+                                continue
+                            frame_newcomer_matches.append(uid)
+
+                all_frame_matches = set(frame_existing_matches) | set(frame_newcomer_matches)
+                if len(all_frame_matches) > 1:
+                    possible.clear()
+                    possible_newcomer.clear()
+                    break
+                if len(frame_existing_matches) == 1:
+                    possible.add(frame_existing_matches[0])
+                elif len(frame_newcomer_matches) == 1:
+                    possible.add(frame_newcomer_matches[0])
+                    possible_newcomer.add(frame_newcomer_matches[0])
+
             if len(possible) == 1:
                 uid = next(iter(possible))
+                is_only_newcomer = uid in possible_newcomer and uid not in old
                 for rid in group:
                     for gift in packets[rid]:
                         gift['inferred_uid'] = uid
                         gift['inference_method'] = (
-                            'blind_box_first_rank_window' if uid in newcomers else 'blind_box_rank_window'
+                            'blind_box_first_rank_window' if is_only_newcomer else 'blind_box_rank_window'
                         )
+
+    # Pass 2: 同场唯一高阶大航海徽章（总督/提督）+ 榜单正向增量双重印证兜底（blind_box_rank_medal）
+    if not session_uid_names or (not session_room_badges and not session_worn_badges):
+        return
+    room_badges = session_room_badges or {}
+    worn_badges = session_worn_badges or {}
+    for mask, groups in by_mask.items():
+        same_mask_uids = [
+            u for u, u_names in session_uid_names.items()
+            if any(n.casefold().startswith(mask) for n in u_names)
+        ]
+        if not same_mask_uids:
+            continue
+        for group in groups:
+            existing_methods = {g['inference_method'] for rid in group for g in packets[rid]}
+            if existing_methods - {None, 'blind_box_first_rank_window'}:
+                continue
+            first_rank_uids = {
+                g['inferred_uid'] for rid in group for g in packets[rid]
+                if g['inference_method'] == 'blind_box_first_rank_window'
+            }
+            first, last = receipts[group[0]], receipts[group[-1]]
+            if last - first > 600:
+                continue
+            lo = bisect_left(rank_times, first - 3) - 1
+            if lo < 0 or first - rank_times[lo] > 120:
+                continue
+            group_gifts = [g for rid in group for g in packets[rid]]
+            points = sum(g['output_milli_yuan'] for g in group_gifts) // 100
+            g0 = group_gifts[0]
+            room_b = (
+                (g0['medal_ruid'], g0['guard_level'])
+                if (g0['medal_ruid'] and g0['guard_level'] in (1, 2) and (g0['medal_level'] or 0) >= 30
+                    and (anchor_uid is None or g0['medal_ruid'] == anchor_uid))
+                else None
+            )
+            worn_b = (
+                (g0['worn_medal_ruid'], g0['worn_medal_guard_level'])
+                if (g0['worn_medal_ruid'] and g0['worn_medal_guard_level'] in (1, 2)
+                    and (g0['worn_medal_level'] or 0) >= 35)
+                else None
+            )
+            if room_b and (
+                not all(
+                    g['medal_ruid'] == room_b[0] and g['guard_level'] == room_b[1]
+                    and (g['medal_level'] or 0) >= 30
+                    for g in group_gifts
+                )
+            ):
+                room_b = None
+            if worn_b and (
+                not all(
+                    g['worn_medal_ruid'] == worn_b[0] and g['worn_medal_guard_level'] == worn_b[1]
+                    and (g['worn_medal_level'] or 0) >= 35
+                    for g in group_gifts
+                )
+            ):
+                worn_b = None
+            g_lvs = {g['medal_level'] for g in group_gifts if g['medal_level']} if room_b else set()
+            g_wlvs = {g['worn_medal_level'] for g in group_gifts if g['worn_medal_level']} if worn_b else set()
+            if room_b and (not g_lvs or max(g_lvs) - min(g_lvs) > 2):
+                room_b = None
+            if worn_b and (not g_wlvs or max(g_wlvs) - min(g_wlvs) > 2):
+                worn_b = None
+            if not room_b and not worn_b:
+                continue
+            cand_uids = set()
+            for u in same_mask_uids:
+                ok_r = bool(
+                    room_b and all(
+                        any(
+                            rb[0] == room_b[0] and rb[1] == room_b[1] and rb[2] > 0 and abs(rb[2] - lv) <= 2
+                            for rb in room_badges.get(u, ())
+                        )
+                        for lv in g_lvs
+                    )
+                )
+                ok_w = bool(
+                    worn_b and all(
+                        any(
+                            wb[0] == worn_b[0] and wb[1] == worn_b[1] and wb[2] > 0 and abs(wb[2] - lv) <= 2
+                            for wb in worn_badges.get(u, ())
+                        )
+                        for lv in g_wlvs
+                    )
+                )
+                if ok_r or ok_w:
+                    cand_uids.add(u)
+            if len(cand_uids) != 1:
+                continue
+            uid = next(iter(cand_uids))
+            if first_rank_uids and first_rank_uids != {uid}:
+                continue
+            # 确保本场不存在另一位同首字观众持有相同 (ruid, guard_level)（任意牌子等级均视为冲突）
+            if any(
+                other != uid and (
+                    (room_b and any(rb[0] == room_b[0] and rb[1] == room_b[1] for rb in room_badges.get(other, ())))
+                    or (worn_b and any(wb[0] == worn_b[0] and wb[1] == worn_b[1] for wb in worn_badges.get(other, ())))
+                )
+                for other in same_mask_uids
+            ):
+                continue
+            before, old, old_names = ranks[lo]
+            after_lo = bisect_right(rank_times, max(last, max(g['event_ts'] for g in group_gifts)))
+            after_hi = bisect_right(rank_times, last + 60)
+            if after_lo >= after_hi:
+                continue
+            # 取 uid 在 first-3 之前最近一次可见分值作保守基线（若从未在榜则基线为 0）
+            if uid in old:
+                uid_base = old[uid]
+            else:
+                uid_base = 0
+                for prev_idx in range(lo, -1, -1):
+                    if uid in ranks[prev_idx][1]:
+                        uid_base = ranks[prev_idx][1][uid]
+                        break
+            group_ids = set(group)
+            u_md5 = uid_md5(uid)
+            confirmed = False
+            for after_idx in range(after_lo, after_hi):
+                after, final_scores, _ = ranks[after_idx]
+                op_slice = other_paid_sorted[
+                    bisect_left(other_times, before - 1):bisect_right(other_times, after + 1)
+                ]
+                if any(
+                    o_uid is None or o_uid == uid or (o_fc and o_fc.casefold() == mask)
+                    for _, o_uid, o_fc in op_slice
+                ):
+                    break
+                nearby = ids[bisect_left(gift_times, before - 1):bisect_right(gift_times, after + 1)]
+                competitors = [rid for rid in nearby if rid not in group_ids]
+                if any(
+                    any(not g['face_known'] or g['is_mystery'] for g in packets[rid])
+                    for rid in competitors
+                ):
+                    break
+                # 复用 Pass 1 同等严格的逐包隔离：同首字匿名普通礼、模糊发送者、重复 tid 等一律拦截
+                uid_own_other_pts = 0
+                blocked = False
+                for rid in competitors:
+                    items = packets[rid]
+                    if all(g['coin_type'] != 'gold' for g in items):
+                        continue
+                    if all((g['raw_uid'] == uid or g['clue_md5'] == u_md5) for g in items):
+                        if any(
+                            g['coin_type'] == 'gold' and (
+                                g['is_blind_box'] or g['output_milli_yuan'] <= 0 or g['output_milli_yuan'] % 100
+                                or not g['tid'] or tid_counts[(g['tid'], g['batch_index'])] != 1
+                            )
+                            for g in items
+                        ):
+                            blocked = True
+                            break
+                        for g in items:
+                            if g['coin_type'] == 'gold':
+                                uid_own_other_pts += g['output_milli_yuan'] // 100
+                        continue
+                    proven_other = all(
+                        (g['raw_uid'] is not None and g['raw_uid'] != uid)
+                        or (g['clue_md5'] is not None and g['clue_md5'] != u_md5)
+                        for g in items
+                    )
+                    diff_mask = any_masks[rid] is not None and any_masks[rid] != mask
+                    if proven_other or diff_mask:
+                        continue
+                    blocked = True
+                    break
+                if blocked:
+                    continue
+                earliest = min(min(receipts[rid], g['event_ts']) for rid in group for g in packets[rid])
+                if uid in old and any(
+                    frame[1].get(uid, uid_base) != uid_base
+                    for frame in ranks[lo + 1:bisect_left(rank_times, earliest - 0.1)]
+                ):
+                    break
+                samples = [frame[1][uid] for frame in ranks[lo:after_idx + 1] if uid in frame[1]]
+                if any(y < x for x, y in zip(samples, samples[1:])):
+                    break
+                uid_final = final_scores.get(uid, 0)
+                if uid_final - uid_base < points + uid_own_other_pts:
+                    continue
+                # 若 uid 原不在满榜内，要求其最终分严格突破原垫底分，排除他人离房被动顶榜
+                if uid not in old and len(old) >= 7 and uid_final <= min(old.values()):
+                    continue
+                # 中间任意一帧存在另一位同首字观众跳变 >= points 则视为竞争冲突
+                if any(
+                    other != uid and (val - old.get(other, 0)) >= points
+                    and (
+                        other in same_mask_uids
+                        or (frame_names.get(other, '') or old_names.get(other, '')).casefold().startswith(mask)
+                    )
+                    for _, frame_scores, frame_names in ranks[lo + 1:after_idx + 1]
+                    for other, val in frame_scores.items()
+                ):
+                    break
+                confirmed = True
+                break
+            if not confirmed:
+                continue
+            for rid in group:
+                for gift in packets[rid]:
+                    gift['inferred_uid'] = uid
+                    gift['inference_method'] = 'blind_box_rank_medal'
 
 
 def extract_session_events(
