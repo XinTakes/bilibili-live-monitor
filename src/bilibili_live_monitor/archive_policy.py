@@ -84,7 +84,9 @@ def decode_error(error):
         return False
     stderr = getattr(error, 'stderr', b'') or b''
     text = (stderr.decode(errors='replace') if isinstance(stderr, bytes) else str(stderr)).lower()
-    if any(line.startswith('[aac @ ') and 'invalid band type' in line for line in text.splitlines()):
+    # FFmpeg AAC 解码器在 error 级别只报码流损坏（invalid band type、Number of bands exceeds limit、
+    # Input buffer exhausted 等，措辞随损坏位置变化）；运行故障已由 execution_error 排除，故按来源整体识别。
+    if any(line.startswith('[aac @ ') for line in text.splitlines()):
         return True
     return any(marker in text for marker in (
         'corrupt decoded frame', 'error while decoding', 'invalid data found when processing input',
