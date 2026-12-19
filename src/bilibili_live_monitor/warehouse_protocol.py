@@ -1748,7 +1748,13 @@ def extract_session_events(
                 continue
             seen_keys.add(dedup)
             g_name = clean_uname(data.get('gift_name')) or {1: '总督', 2: '提督', 3: '舰长'}.get(lvl, '大航海')
-            paid = toast_extra.get('paid_price') if toast_extra.get('paid_price') is not None else guard_price
+            toast_paid = toast_extra.get('paid_price')
+            if toast_paid is not None:
+                paid = toast_paid
+                # GUARD_BUY.price 仅为单月标价：单月续费保留面值口径，多月连开对齐整单实付总额。
+                output = (paid if paid > 0 else guard_price * num) if num > 1 else guard_price
+            else:
+                paid = output = guard_price * num
             uname = toast_extra.get('uname') or clean_uname(data.get('username'))
             events.append({
                 'room_id': str(room_id),
@@ -1776,7 +1782,7 @@ def extract_session_events(
                 'quantity': num,
                 'coin_type': 'gold',
                 'paid_milli_yuan': paid,
-                'output_milli_yuan': guard_price,
+                'output_milli_yuan': output,
                 'content_text': None,
                 'source_ref': f'raw:{raw_id}',
             })
@@ -2158,7 +2164,10 @@ def _extract_from_timeline_fallback(
             ev_type = gift.get('event_type')
             if ev_type == 'GUARD_BUY':
                 norm_kind = 'guard'
-                paid = out_val = nonneg_int(gift.get('guard_price_gold')) or 0
+                num = pos_int(gift.get('num')) or 1
+                order_total = nonneg_int(gift.get('guard_order_total_milli'))
+                guard_price = nonneg_int(gift.get('guard_price_gold')) or 0
+                paid = out_val = order_total if order_total is not None else (guard_price * num)
             elif ev_type == 'SUPER_CHAT_MESSAGE':
                 norm_kind = 'sc'
                 paid = out_val = (nonneg_int(gift.get('price_yuan')) or 0) * 1000
