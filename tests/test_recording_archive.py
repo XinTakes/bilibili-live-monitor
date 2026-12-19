@@ -47,7 +47,7 @@ def args(root, action='plan', **kwargs):
                               execute=False, permanent=False, **kwargs)
 
 
-@pytest.mark.parametrize('message', [b'Input buffer exhausted before END element found', b'invalid band type'])
+@pytest.mark.parametrize('message', [b'Input buffer exhausted before END element found', b'invalid band type', b'Number of bands (15) exceeds limit (14).'])
 def test_frame_probe_retains_aac_decode_corruption(monkeypatch, tmp_path, message):
     monkeypatch.setattr(archive, 'command', lambda *_: SimpleNamespace(
         stderr=b'[aac @ 0x01] ' + message + b'\n', stdout=b'{}'))
