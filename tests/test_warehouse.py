@@ -2462,3 +2462,89 @@ def test_raw_wire_bytes_combo_conflict_and_post_merge_allows_ext(tmp_path: Path)
     with sqlite3.connect(wh_path) as wh:
         assert wh.execute("SELECT allows_ext_medal FROM dim_rooms WHERE room_id = '556010'").fetchone()[0] == 0
         assert wh.execute("SELECT COUNT(*) FROM dim_rooms WHERE room_id = '610'").fetchone()[0] == 0
+
+
+def test_multimonth_guard_buy_output_matches_order_total_and_fallback():
+    """多月大航海：有 USER_TOAST_MSG_V2 取整单实付，缺失时按单月标价×月数回退；单月折扣保持面值。"""
+    from bilibili_live_monitor.warehouse_protocol import extract_session_events
+
+    start_ts = 1793000000.0
+    cutoff_ts = start_ts + 300.0
+    raw_rows = [
+        # 1) 12 个月舰长 + USER_TOAST_MSG_V2（整单实付 2016000，GUARD_BUY.price 为单月 198000）
+        (1, iso(start_ts + 10), 'GUARD_BUY', {
+            'cmd': 'GUARD_BUY',
+            'data': {
+                'uid': 880001, 'username': '年舰观众', 'guard_level': 3,
+                'num': 12, 'price': 198000, 'gift_id': 10003, 'gift_name': '舰长',
+                'start_time': int(start_ts + 10),
+            },
+        }),
+        (2, iso(start_ts + 10), 'USER_TOAST_MSG_V2', {
+            'cmd': 'USER_TOAST_MSG_V2',
+            'data': {
+                'sender_uinfo': {'uid': 880001, 'base': {'name': '年舰观众', 'face': ''}},
+                'guard_info': {'guard_level': 3, 'start_time': int(start_ts + 10), 'role_name': '舰长'},
+                'pay_info': {'payflow_id': 'pf_multi_12', 'price': 2016000, 'num': 12, 'unit': '月'},
+            },
+        }),
+        # 2) 3 个月舰长但缺失 USER_TOAST_MSG_V2：回退为 198000 * 3
+        (3, iso(start_ts + 20), 'GUARD_BUY', {
+            'cmd': 'GUARD_BUY',
+            'data': {
+                'uid': 880002, 'username': '季舰观众', 'guard_level': 3,
+                'num': 3, 'price': 198000, 'gift_id': 10003, 'gift_name': '舰长',
+                'start_time': int(start_ts + 20),
+            },
+        }),
+        # 3) 单月折扣续舰（实付 138000，单月标价 198000）：保持 paid=138000, output=198000
+        (4, iso(start_ts + 30), 'GUARD_BUY', {
+            'cmd': 'GUARD_BUY',
+            'data': {
+                'uid': 880003, 'username': '单月观众', 'guard_level': 3,
+                'num': 1, 'price': 198000, 'gift_id': 10003, 'gift_name': '舰长',
+                'start_time': int(start_ts + 30),
+            },
+        }),
+        (5, iso(start_ts + 30), 'USER_TOAST_MSG_V2', {
+            'cmd': 'USER_TOAST_MSG_V2',
+            'data': {
+                'sender_uinfo': {'uid': 880003, 'base': {'name': '单月观众', 'face': ''}},
+                'guard_info': {'guard_level': 3, 'start_time': int(start_ts + 30), 'role_name': '舰长'},
+                'pay_info': {'payflow_id': 'pf_single_1', 'price': 138000, 'num': 1, 'unit': '月'},
+            },
+        }),
+    ]
+    evs = extract_session_events('555020', start_ts, cutoff_ts, raw_rows)
+    by_uid = {e['raw_uid']: e for e in evs}
+    assert (by_uid[880001]['quantity'], by_uid[880001]['paid_milli_yuan'], by_uid[880001]['output_milli_yuan']) == (
+        12, 2016000, 2016000,
+    )
+    assert (by_uid[880002]['quantity'], by_uid[880002]['paid_milli_yuan'], by_uid[880002]['output_milli_yuan']) == (
+        3, 594000, 594000,
+    )
+    assert (by_uid[880003]['quantity'], by_uid[880003]['paid_milli_yuan'], by_uid[880003]['output_milli_yuan']) == (
+        1, 138000, 198000,
+    )
+
+    # timeline 回退路径同样处理多月大航海（优先 guard_order_total_milli，否则 guard_price_gold * num）
+    tl_rows = [
+        (1, 'gift', iso(start_ts + 40), {
+            'author': '旧库年舰', 'sender_uid': '880004', 'identity_status': 'platform_uid',
+            'gift': {
+                'event_type': 'GUARD_BUY', 'gift_name': '舰长', 'num': 12,
+                'guard_price_gold': 198000, 'guard_order_total_milli': 2016000, 'time_source': 'event',
+            },
+        }),
+        (2, 'gift', iso(start_ts + 50), {
+            'author': '旧库季舰', 'sender_uid': '880005', 'identity_status': 'platform_uid',
+            'gift': {
+                'event_type': 'GUARD_BUY', 'gift_name': '舰长', 'num': 3,
+                'guard_price_gold': 198000, 'time_source': 'event',
+            },
+        }),
+    ]
+    tl_evs = extract_session_events('555020', start_ts, cutoff_ts, [], tl_rows)
+    tl_by_uid = {e['raw_uid']: e for e in tl_evs}
+    assert (tl_by_uid[880004]['paid_milli_yuan'], tl_by_uid[880004]['output_milli_yuan']) == (2016000, 2016000)
+    assert (tl_by_uid[880005]['paid_milli_yuan'], tl_by_uid[880005]['output_milli_yuan']) == (594000, 594000)
