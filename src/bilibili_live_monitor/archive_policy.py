@@ -89,7 +89,9 @@ def decode_error(error):
     if any(line.startswith('[aac @ ') for line in text.splitlines()):
         return True
     return any(marker in text for marker in (
-        'corrupt decoded frame', 'error while decoding', 'invalid data found when processing input',
+        'corrupt decoded frame', 'corrupt input packet', 'invalid pcm packet',
+        'decoder requires channel layout to be set', 'error while decoding',
+        'invalid data found when processing input',
         'input buffer exhausted before end element found',
         'invalid nal unit', 'moov atom not found', 'error parsing nal unit', 'co located pocs unavailable',
         'non-existing pps', 'decode_slice_header error', 'reference picture missing',
