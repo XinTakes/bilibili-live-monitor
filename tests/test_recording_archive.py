@@ -573,3 +573,165 @@ def test_corrupt_output_is_failure_not_a_persistent_source_skip(tmp_path, monkey
     result = archive_daily.process(archive.inventory(root)[0], (), trash_originals=True)
     assert result['status'] == 'failed'
     assert source.exists() and not archive.skip_path(source).exists()
+
+
+def wav_fixture(tmp_path, *, seconds=5.0, stage='completed'):
+    import math
+    import struct
+    import wave
+
+    root = tmp_path / 'sessions'
+    scene = root / 'one'
+    scene.mkdir(parents=True)
+    source = tmp_path / 'recordings' / '123456' / 'abcdef-20260101T000000Z-abcd-00000.wav'
+    source.parent.mkdir(parents=True)
+    sr = 16000
+    n = int(sr * seconds)
+    with wave.open(str(source), 'wb') as wf:
+        wf.setparams((1, 2, sr, 0, 'NONE', 'not compressed'))
+        frames = b''.join(struct.pack('<h', int(12000 * math.sin(2 * math.pi * 440 * i / sr))) for i in range(n))
+        wf.writeframes(frames)
+    os.utime(source, (time.time() - 60, time.time() - 60))
+    row = {'path': str(source), **media.file_stat(source), 'sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
+           'duration_sec': seconds, 'sealed': 'sealed_readable', 'room_id': '123456', 'name': source.name,
+           'suffix': '.wav', 'audio_codec': 'pcm_s16le'}
+    (scene / 'config.json').write_text(json.dumps({'recording_root': str(source.parent)}))
+    (scene / 'workflow.json').write_text(json.dumps({'stage': stage}))
+    (scene / 'offline').mkdir()
+    (scene / 'offline/manifest.json').write_text(json.dumps({'rows': [row]}))
+    return root, source, row
+
+
+def test_wav_end_to_end_opus_archive_cleanup_and_dedup_source_paths(tmp_path, monkeypatch):
+    root, source, row = wav_fixture(tmp_path, seconds=5.0)
+    manifest_before = (root / 'one/offline/manifest.json').read_bytes()
+    real_command = archive.command
+
+    def command_no_trash(argv, **kwargs):
+        if argv and argv[0] == 'trash':
+            os.unlink(argv[1])
+            return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+        return real_command(argv, **kwargs)
+
+    monkeypatch.setattr(archive, 'command', command_no_trash)
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+
+    items = archive.inventory(root)
+    assert len(items) == 1
+    assert items[0]['action'] == 'encode'
+    assert items[0]['output'].endswith('/archive/' + source.name + '.opus')
+
+    result = archive_daily.process(items[0], (), trash_originals=True)
+    assert result['status'] == 'trashed'
+    assert not source.exists()
+    target = media.archive_path(source)
+    assert target.is_file() and target.suffix == '.opus'
+    assert target.stat().st_size < row['size'] // 4
+    assert (root / 'one/offline/manifest.json').read_bytes() == manifest_before
+
+    # Transparent resolution via legacy WAV manifest row + recursive source_paths dedup
+    assert media.resolve_media(source) == target
+    assert media.archived_input(row) == target
+    offline_asr._verify_identity(row)
+    assert media.source_paths(source.parent, {'.wav', '.opus', '.mkv'}, recursive=True) == [source]
+    assert media.source_paths(source.parent, {'.wav', '.opus', '.mkv'}, recursive=False) == [source]
+    assert archive.inventory(root)[0]['action'] == 'archived'
+    assert archive.main(args(root, 'verify')) == 0
+
+
+def test_wav_corrupt_input_retains_original_and_skips(tmp_path, monkeypatch):
+    root, source, _ = wav_fixture(tmp_path, seconds=1.0)
+    source.write_bytes(b'not a valid wav file at all')
+    os.utime(source, (time.time() - 60, time.time() - 60))
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    item = archive.inventory(root)[0]
+    result = archive_daily.process(item, (), trash_originals=True)
+    assert result['status'] == 'skipped'
+    assert result['reason'] == 'source_decode_error'
+    assert result['warning']
+    assert source.exists() and not media.archive_path(source).exists()
+    assert archive.inventory(root)[0]['reason'] == 'source_decode_error'
+
+
+def test_opus_files_remain_audio_only_skipped(tmp_path):
+    root, source, row = wav_fixture(tmp_path, seconds=1.0)
+    opus_src = source.with_suffix('.opus')
+    source.rename(opus_src)
+    row = {**row, 'path': str(opus_src), 'name': opus_src.name, 'suffix': '.opus', **media.file_stat(opus_src)}
+    (root / 'one/offline/manifest.json').write_text(json.dumps({'rows': [row]}))
+    items = archive.inventory(root)
+    assert items[0]['action'] == 'skip'
+    assert items[0]['reason'] == 'audio_only_or_unsupported'
+
+
+def test_wav_truncated_odd_byte_and_zero_byte_skip_cleanly(tmp_path, monkeypatch):
+    # 1. Valid header but odd-byte truncated PCM payload -> source_decode_error (not failed)
+    root, source, _ = wav_fixture(tmp_path / 'odd', seconds=1.0)
+    raw = source.read_bytes()
+    source.write_bytes(raw[:-3])  # odd payload length -> invalid 16-bit PCM tail
+    os.utime(source, (time.time() - 60, time.time() - 60))
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    result = archive_daily.process(archive.inventory(root)[0], (), trash_originals=True)
+    assert result['status'] == 'skipped'
+    assert result['reason'] == 'source_decode_error'
+    assert source.exists()
+
+    # 2. Zero-byte WAV -> source_decode_error
+    root0, src0, _ = wav_fixture(tmp_path / 'zero', seconds=1.0)
+    src0.write_bytes(b'')
+    os.utime(src0, (time.time() - 60, time.time() - 60))
+    res0 = archive_daily.process(archive.inventory(root0)[0], (), trash_originals=True)
+    assert res0['status'] == 'skipped'
+    assert res0['reason'] == 'source_decode_error'
+    assert src0.exists()
+
+
+def test_wav_multichannel_skips_as_unsupported_profile(tmp_path, monkeypatch):
+    import struct
+    import wave
+
+    root, source, _ = wav_fixture(tmp_path, seconds=1.0)
+    with wave.open(str(source), 'wb') as wf:
+        wf.setparams((3, 2, 16000, 0, 'NONE', 'not compressed'))
+        wf.writeframes(struct.pack('<hhh', 0, 0, 0) * 1600)
+    os.utime(source, (time.time() - 60, time.time() - 60))
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    result = archive_daily.process(archive.inventory(root)[0], (), trash_originals=True)
+    assert result['status'] == 'skipped'
+    assert result['reason'] == 'unsupported_profile'
+    assert source.exists()
+
+
+def test_wav_dry_run_retain_marker_no_size_saving_and_uppercase_receipt(tmp_path, monkeypatch):
+    # 1. Tiny WAV where Opus container header is larger than PCM payload -> no_size_saving
+    root_tiny, src_tiny, _ = wav_fixture(tmp_path / 'tiny', seconds=0.002)
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+    real_command = archive.command
+    monkeypatch.setattr(
+        archive, 'command',
+        lambda argv, **kw: (os.unlink(argv[1]), SimpleNamespace(returncode=0, stdout=b'', stderr=b''))[1]
+        if argv and argv[0] == 'trash' else real_command(argv, **kw),
+    )
+    res_tiny = archive_daily.process(archive.inventory(root_tiny)[0], (), trash_originals=True)
+    assert res_tiny['status'] == 'skipped'
+    assert res_tiny['reason'] == 'no_size_saving'
+    assert src_tiny.exists() and not list(media.archive_path(src_tiny).parent.glob('*.partial.opus'))
+
+    # 2. dry_run only writes scratch, leaves source dir untouched; retain marker keeps original
+    root, source, row = wav_fixture(tmp_path / 'retain', seconds=3.0)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    dry = archive.dry_run(archive.inventory(root)[0], scratch)
+    assert dry['status'] == 'validated' and dry['saved_bytes'] > 0
+    assert not media.archive_path(source).exists()
+    (source.parent / (source.name + '.archive-retain')).write_text('')
+    res = archive_daily.process(archive.inventory(root)[0], (), trash_originals=True)
+    assert res['status'] == 'archived' and res['original_retained'] is True
+    assert source.exists() and media.archive_path(source).is_file()
+
+    # 3. Uppercase .WAV receipt is discovered by source_paths
+    upper_dir = tmp_path / 'upper'
+    (upper_dir / 'archive').mkdir(parents=True)
+    upper_src = upper_dir / 'abcdef-20260101T000000Z-abcd-00000.WAV'
+    media.receipt_path(upper_src).write_text('{}')
+    assert media.source_paths(upper_dir, {'.wav', '.opus'}, recursive=True) == [upper_src]

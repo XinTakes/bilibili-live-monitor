@@ -21,6 +21,8 @@ from .media_codec import POLICY, CodecParametersError, prepare_video
 
 ArchiveSkip = archive_policy.ArchiveSkip
 skip_path = archive_policy.skip_path
+SUPPORTED_SUFFIXES = ('.mkv', '.wav')
+WAV_AUDIO_BITRATE = 32_000
 
 
 def retain_original(item, skip):
@@ -103,6 +105,34 @@ def streams(info):
     if len(video) != 1 or len(audio) != 1 or len(info['streams']) != 2:
         raise ArchiveSkip('unsupported_streams', '仅支持一条视频和一条音轨，保留原片', warning=True)
     return video[0], audio[0]
+
+
+def audio_streams(info):
+    audio = [s for s in info.get('streams', []) if s.get('codec_type') == 'audio']
+    if len(audio) != 1 or len(info.get('streams', [])) != 1:
+        raise ArchiveSkip('unsupported_streams', '仅支持单条音轨，保留原片', warning=True)
+    return audio[0]
+
+
+def verify_wav_output(source_info, target):
+    try:
+        info = probe(target)
+    except ArchiveSkip as error:
+        raise ValueError('音频归档输出解码失败：' + str(error)) from error
+    before_a = audio_streams(source_info)
+    try:
+        audio = audio_streams(info)
+    except ArchiveSkip as error:
+        raise ValueError('音频归档输出轨道结构无效：' + str(error)) from error
+    duration = float(info.get('format', {}).get('duration') or audio.get('duration') or 0)
+    original_duration = float(source_info.get('format', {}).get('duration') or before_a.get('duration') or 0)
+    if not math.isfinite(duration) or duration <= 0 or abs(duration - original_duration) > .25:
+        raise ValueError('音频归档时长不匹配')
+    if audio.get('codec_name') != 'opus' or audio.get('channels') != before_a.get('channels'):
+        raise ValueError('音频归档编码或声道不匹配')
+    command(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-threads', '2', '-i', str(target),
+             '-map', '0:a:0', '-f', 'null', '-'])
+    return info
 
 
 def check_profile(info):
@@ -218,7 +248,7 @@ def inventory(root, session_ids=()):
                 item.update(action='skip', reason='referenced_by_unfinished_session')
             elif any(manifest_identity(ref_row) != manifest_identity(row) for _, _, ref_row in refs):
                 item.update(action='skip', reason='conflicting_source_identity')
-            elif source.suffix.lower() != '.mkv':
+            elif source.suffix.lower() not in SUPPORTED_SUFFIXES:
                 item.update(action='skip', reason='audio_only_or_unsupported')
             elif not (source.is_relative_to(recording_root)
                       or source.is_relative_to((directory / 'offline/recovered').resolve())):
@@ -305,7 +335,77 @@ def encode(item, lock_fd, *, scratch_dir=None):
         raise
 
 
+def _encode_wav(item, lock_fd, *, scratch_dir=None):
+    check_source(item)
+    source, target = Path(item['source']), Path(item['output'])
+    input_sha = source_digest(source)
+    check_source(item)
+    if scratch_dir is not None:
+        target = scratch_dir / 'archive.opus'
+    try:
+        source_info = probe(source)
+    except subprocess.CalledProcessError as error:
+        if archive_policy.decode_error(error):
+            raise ArchiveSkip('source_decode_error', '音频原片解码损坏，保留原片：' + str(error.stderr)[-1500:], warning=True) from error
+        raise
+    before_a = audio_streams(source_info)
+    channels = before_a.get('channels')
+    if not isinstance(channels, int) or channels not in (1, 2):
+        raise ArchiveSkip('unsupported_profile', '未支持的音频声道数：仅支持单声道或立体声，保留原片', warning=True)
+    raw_duration = source_info.get('format', {}).get('duration') or before_a.get('duration')
+    try:
+        duration = float(raw_duration)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if not math.isfinite(duration) or duration <= 0:
+        raise ArchiveSkip('invalid_duration', '音频原片时长无效，保留原片', warning=True)
+    try:
+        command(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-threads', '2',
+                 '-i', str(source), '-map', '0:a:0', '-f', 'null', '-'])
+    except subprocess.CalledProcessError as error:
+        if archive_policy.decode_error(error):
+            raise ArchiveSkip('source_decode_error', '音频原片解码损坏，保留原片：' + str(error.stderr)[-1500:], warning=True) from error
+        raise
+    needed = max(source.stat().st_size, int(duration * (WAV_AUDIO_BITRATE // 8) * 2))
+    if shutil.disk_usage(scratch_dir or source.parent).free < 5 * 1024**3 + needed:
+        raise ValueError('不足以保留5GiB余量并写入归档')
+    target.parent.mkdir(exist_ok=True)
+    temporary = target.with_name(f'.{target.stem}.{os.getpid()}.partial.opus')
+    if target.exists() or scratch_dir is None and receipt_path(source).exists():
+        raise ValueError('归档目标已存在，先inspect，不覆盖')
+    try:
+        transcode(['nice', '-n', '10', 'ffmpeg', '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-n',
+                   '-i', str(source), '-vn', '-map', '0:a:0',
+                   '-c:a', 'libopus', '-b:a', f'{WAV_AUDIO_BITRATE // 1000}k', '-ac', str(channels), '-vbr', 'on',
+                   str(temporary)],
+                  pass_fds=(lock_fd,) if isinstance(lock_fd, int) else tuple(lock_fd))
+        output_info = verify_wav_output(source_info, temporary)
+        if source_digest(source) != input_sha:
+            raise ValueError('转码期间原片内容改变，保留原片')
+        check_source(item)
+        if temporary.stat().st_size >= source.stat().st_size:
+            raise ArchiveSkip('no_size_saving', '成品没有变小，保留原片')
+        if scratch_dir is not None:
+            return {'source': str(source), 'status': 'validated',
+                    'saved_bytes': source.stat().st_size - temporary.stat().st_size}
+        os.link(temporary, target)
+        saved = {'status': 'archived', 'source': str(source), 'source_stat': item['source_stat'],
+                 'input_sha256': input_sha, 'output': str(target), 'output_stat': file_stat(target),
+                 'source_info': source_info, 'legacy_row': item['legacy_row'],
+                 'output_duration': float(output_info['format']['duration']),
+                 'audio_bitrate': WAV_AUDIO_BITRATE, 'audio_codec': 'opus',
+                 'verified_at': datetime.now(timezone.utc).isoformat()}
+        if 'source_inode' in item:
+            saved['source_inode'] = item['source_inode']
+        atomic_json(receipt_path(source), saved)
+        return {'source': str(source), 'status': 'archived', 'saved_bytes': source.stat().st_size - target.stat().st_size}
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _encode(item, lock_fd, *, scratch_dir=None):
+    if Path(item['source']).suffix.lower() == '.wav':
+        return _encode_wav(item, lock_fd, scratch_dir=scratch_dir)
     check_source(item)
     source, target = Path(item['source']), Path(item['output'])
     input_sha = source_digest(source)
@@ -405,10 +505,13 @@ def cleanup(item, *, permanent=False):
         raise ValueError('归档记录与会话清单不匹配，不能清理')
     if any(value != saved[key] for key, value in source_snapshot(source).items() if key in saved):
         raise ValueError('原片已变化，不能清理')
-    source_info = saved['source_info']
-    if 'timestamp_max_adjustment_us' not in source_info:
-        source_info = probe(source, frames=True)
-    verify_output(source_info, archive_path(source))
+    if source.suffix.lower() == '.wav':
+        verify_wav_output(saved['source_info'], archive_path(source))
+    else:
+        source_info = saved['source_info']
+        if 'timestamp_max_adjustment_us' not in source_info:
+            source_info = probe(source, frames=True)
+        verify_output(source_info, archive_path(source))
     check_source(item)
     if original_retained(source):
         raise ValueError('原片有显式保留标记，禁止删除或Trash')
@@ -482,7 +585,10 @@ def main(args):
                     result = cleanup(item, permanent=args.permanent)
                 else:
                     saved = archive_receipt(item['source'])
-                    verify_output(saved['source_info'], Path(item['output']))
+                    if Path(item['source']).suffix.lower() == '.wav':
+                        verify_wav_output(saved['source_info'], Path(item['output']))
+                    else:
+                        verify_output(saved['source_info'], Path(item['output']))
                     result = {'source': item['source'], 'status': 'verified'}
                 results.append(result)
             except ArchiveSkip as skip:

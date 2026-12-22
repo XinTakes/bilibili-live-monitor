@@ -2,10 +2,13 @@
 import json
 from pathlib import Path
 
+ARCHIVE_SUFFIXES = {'.mkv': '.mp4', '.wav': '.opus'}
+
 
 def archive_path(source):
     source = Path(source).resolve()
-    return source.parent / 'archive' / (source.name + '.mp4')
+    ext = ARCHIVE_SUFFIXES.get(source.suffix.lower(), '.mp4')
+    return source.parent / 'archive' / (source.name + ext)
 
 
 def receipt_path(source):
@@ -63,15 +66,25 @@ def archived_input(row):
 def source_paths(root, suffixes, *, recursive=False):
     """扫描时把已迁移原片作为逻辑输入列一次，不重复列压缩副本。"""
     root = Path(root).resolve()
+    wanted = {suffix.lower() for suffix in suffixes}
     files = root.rglob('*') if recursive else root.iterdir()
-    paths = {p for p in files if p.is_file() and p.suffix.lower() in suffixes
-             and not any(part == '.codec-media' or part.startswith('.archive-retire-')
+    paths = {p for p in files if p.is_file() and p.suffix.lower() in wanted
+             and not any(part in {'.codec-media', 'archive'} or part.startswith('.archive-retire-')
                          for part in p.relative_to(root).parts)}
-    pattern = '**/archive/*.mkv.json' if recursive else 'archive/*.mkv.json'
-    for receipt in root.glob(pattern):
-        # 只按固定文件名枚举，留给本场筛选后的读取去验收。
-        # 不能让另一旧场的坏回执阻断当前直播的离线处理。
-        source = receipt.parent.parent / receipt.name.removesuffix('.json')
-        if not source.exists():
-            paths.add(source)
+    receipt_suffixes = ARCHIVE_SUFFIXES.keys() & wanted
+    if receipt_suffixes:
+        pattern = '**/archive/*.json' if recursive else 'archive/*.json'
+        for receipt in root.glob(pattern):
+            if (not receipt.is_file()
+                    or any(part == '.codec-media' or part.startswith('.archive-retire-')
+                           for part in receipt.relative_to(root).parts)):
+                continue
+            name = receipt.name.removesuffix('.json')
+            if Path(name).suffix.lower() not in receipt_suffixes:
+                continue
+            # 只按固定文件名枚举，留给本场筛选后的读取去验收。
+            # 不能让另一旧场的坏回执阻断当前直播的离线处理。
+            source = receipt.parent.parent / name
+            if not source.exists():
+                paths.add(source)
     return sorted(paths)
