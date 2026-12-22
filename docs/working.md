@@ -1,5 +1,10 @@
 # 工作记录
 
+## 早期 WAV 音频归档为 Opus
+
+- 扩展 `archive_media` 与 `recording_archive` 支持已完成场次的 `.wav` 音频归档：按 `Opus 32 kbps` 压缩写入 `archive/<name>.wav.opus` 并生成 `archive/<name>.wav.json` 回执，校验时长、声道、Opus 编码与完整解码且体积确实变小后才可把原 `.wav` 移入 Trash，历史场次 `offline/manifest.json`、`completed.json` 与 `workflow.json` 原样冻结不动。
+- `source_paths` 递归扫描时显式跳过 `archive/` 目录，避免将 `archive/*.wav.opus` 重复列为物理输入，只通过回执按原 `.wav` 逻辑路径列一次，再经 `resolve_media` / `archived_input` 透明解析到压缩副本；既有 `.opus` 原片继续按 `audio_only_or_unsupported` 跳过。
+
 ## AAC 损坏识别不再依赖具体措辞
 
 - 帧探测或解码时出现 FFmpeg AAC 解码器的 error 行（如 `invalid band type`、`Number of bands exceeds limit`），一律按源文件损坏处理：输出 warning、保留原片并写可复用跳过记录。此前只认 `invalid band type`，同类损坏换个措辞就被当成运行故障，小时归档每轮重试同一文件并整轮失败。磁盘、权限、编码器等运行故障的判定不变。
