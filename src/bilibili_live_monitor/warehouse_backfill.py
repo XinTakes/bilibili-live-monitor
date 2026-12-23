@@ -43,6 +43,7 @@ from .warehouse import (
     assert_distinct_warehouse_path,
     collect_session_databases,
     open_readonly_sqlite,
+    session_sealed_for_warehouse,
     utc_now_iso,
 )
 from .warehouse_evidence import EvidenceCache
@@ -727,8 +728,16 @@ def _process_single_session(
         return {'status': 'skipped_missing_files'}
 
     workflow = json.loads(wf_path.read_text())
-    if workflow.get('stage') != 'completed':
+    stage = workflow.get('stage')
+    if stage not in ('completed', 'attention'):
         return {'status': 'skipped_not_completed'}
+    if stage == 'attention':
+        if state_path.is_symlink():
+            return {'status': 'skipped_workspace_mismatch'}
+        if not state_path.is_file():
+            return {'status': 'skipped_missing_files'}
+        if not session_sealed_for_warehouse(workflow, json.loads(state_path.read_text())):
+            return {'status': 'skipped_not_completed'}
 
     raw_cfg = json.loads(cfg_path.read_text())
     if raw_cfg.get('local_only') is not True:
@@ -756,12 +765,15 @@ def _process_single_session(
         files = _artifact_basis(session_dir) if freshness else None
         old_wf_bytes = wf_path.read_bytes()
         wf_locked = json.loads(old_wf_bytes)
+        state_locked = json.loads(state_path.read_text())
         config = load_config(cfg_path)
-        if wf_locked.get('stage') != 'completed' or config.get('local_only') is not True:
+        if not session_sealed_for_warehouse(wf_locked, state_locked) or config.get('local_only') is not True:
             return {'status': 'skipped_state_changed'}
         workspace = Path(config['workspace']).resolve()
         if workspace != session_dir.resolve():
             return {'status': 'skipped_workspace_mismatch'}
+        if wf_locked.get('stage') == 'attention' and not verify_snapshot(config).get('valid'):
+            return {'status': 'skipped_unverified'}
         db_path = Path(config['database']).resolve()
         assert_distinct_warehouse_path(run.warehouse_path, [db_path])
         linked_path = Path(config['warehouse_database']).resolve() if config.get('warehouse_database') else None
@@ -930,8 +942,9 @@ def _process_single_session(
             encoded_line = (json.dumps(audit_entry, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
             _atomic_write_bytes(history_path, (old_history_bytes or b'') + encoded_line)
 
-            wf_locked['final_artifacts'] = _compute_final_artifacts(workspace)
-            atomic_json(wf_path, wf_locked)
+            if wf_locked.get('stage') == 'completed':
+                wf_locked['final_artifacts'] = _compute_final_artifacts(workspace)
+                atomic_json(wf_path, wf_locked)
         except BaseException as exc:
             # 全链路异常恢复：任何中间步骤失败均还原页面、审计日志与 workflow.json
             for tmp_candidate in temp_paths:
@@ -942,7 +955,8 @@ def _process_single_session(
                 history_path.unlink(missing_ok=True)
             else:
                 _atomic_write_bytes(history_path, old_history_bytes)
-            _atomic_write_bytes(wf_path, old_wf_bytes)
+            if wf_locked.get('stage') == 'completed':
+                _atomic_write_bytes(wf_path, old_wf_bytes)
             if isinstance(exc, ValueError) and '已自动回滚' in str(exc):
                 raise
             raise ValueError(f'回填执行失败，已自动回滚：{type(exc).__name__}: {exc}') from exc
