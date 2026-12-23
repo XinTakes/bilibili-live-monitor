@@ -1112,6 +1112,7 @@
 
 - `warehouse backfill-pages` 一次遍历同时路由两类场次：`local_only=true` 走本地看板回填，已发布场次（`local_only=false` 且配置 remote/url）走远程发布分支；配置缺失或损坏计入 `skipped_local_entry_error`。远程分支沿用同一条解析管线：礼物叠加之后追加匿名弹幕 CRC32 实名叠加（不影响礼物汇总，仅保持口径一致），并补齐 `_load_crc_index`。
 - 未处理优先：有 freshness 收据的场次排进轮转，无收据的场次排最前，新场次不再等待轮转位置。freshness 关闭时保持纯轮转语义。
+- 本地场次因账目不一致而保守跳过时，允许用同一组输入和身份依赖验证跳过收据；命中仍计入 `skipped_accounting_mismatch`，不写页面。进度另记跳过缓存命中数和命中／重算累计 worker 耗时。输入变化时恢复正常校验，旧成功收据保持有效。
 - 新增 `--workers N`（默认 1）：多进程并行处理场次。父进程先写好 freshness `key.json`（`ensure_key`）再派生 worker；断点只对已有收据的场次推进。远程发布的异常按场次容错计入 `remote_failed`，本地写回回滚的 `ValueError` 仍整轮上抛。
 - `_SummaryInput` 重构为单遍扫描 `fingerprint_and_source(decode=)`：warm 路径 `decode=False` 只做字节哈希不解码，freshness 未失效时不再付出 json 解析代价；失效或冷路径同遍完成哈希与解码。指纹字节流与旧实现完全一致（SQL 顺序 raw→items）。
 - 解码改用 orjson（`json_loads`，解析失败或未安装时退回标准库）；所有身份/指纹编码仍用标准库 `json.dumps` 保证字节稳定。依赖加入 pyproject。

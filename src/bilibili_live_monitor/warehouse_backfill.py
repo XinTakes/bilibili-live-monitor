@@ -46,7 +46,7 @@ from .warehouse import (
     utc_now_iso,
 )
 from .warehouse_evidence import EvidenceCache
-from .warehouse_freshness import Freshness, digest, encoded, trace, write_private_json
+from .warehouse_freshness import ACCOUNTING_MISMATCH, Freshness, digest, encoded, trace, write_private_json
 from .warehouse_protocol import (
     clean_uname,
     extract_raw_gift_clues,
@@ -790,8 +790,9 @@ def _process_single_session(
                     'files': files, 'source': fingerprint, 'cutoff': cutoff,
                     'linked': bool(linked_maps), 'blind': hashlib.sha256(encoded(sorted(assignments.items()))).hexdigest(),
                 }
-                if freshness.matches(workspace, basis, maps):
-                    return {'status': 'fresh'}
+                outcome = freshness.outcome(workspace, basis, maps)
+                if outcome is not None:
+                    return {'status': outcome, 'cached': True}
             if cache is not None:
                 packed = cache.read(workspace, fingerprint, config['start_utc'], cutoff)
                 if packed is not None:
@@ -832,6 +833,18 @@ def _process_single_session(
         locked_gift_summary, locked_activity_summary = _recompute_summaries(locked_snapshot, resolved, cutoff)
         expected_count = (locked_snapshot.get('session_summary') or {}).get('gift_count')
         actual_count = sum(row['gift_count'] for row in locked_gift_summary)
+
+        def remember(expected_files, *, outcome='fresh'):
+            if execute and freshness:
+                after = _artifact_basis(workspace)
+                if after == expected_files:
+                    freshness.remember(workspace, {**basis, 'files': after}, maps, accesses, outcome=outcome)
+
+        def skip_accounting_mismatch():
+            if not override_fallback:
+                remember(files, outcome=ACCOUNTING_MISMATCH)
+            return {'status': ACCOUNTING_MISMATCH, 'recomputed': True}
+
         interactive_count = sum(
             int(item['gift'].get('num', 1) or 0)
             for kind, _, item in source['items']
@@ -840,7 +853,7 @@ def _process_single_session(
         )
         if expected_count is not None and actual_count != expected_count:
             if interactive_count and actual_count - interactive_count == expected_count:
-                return {'status': 'skipped_accounting_mismatch', 'recomputed': True}
+                return skip_accounting_mismatch()
             raise ValueError(f'回填后礼物件数不守恒：期望 {expected_count}，实际 {actual_count}')
         # 旧页若需改金额，应重建整场快照；身份回填不能只改明细、留下旧曲线和总额。
         if interactive_count or any(
@@ -851,13 +864,7 @@ def _process_single_session(
             if (sum(row.get('gift_count', 0) for row in previous) != actual_count
                     or round(sum(row.get('value_yuan', 0) for row in previous), 3) != round(
                         sum(row.get('value_yuan', 0) for row in locked_gift_summary), 3)):
-                return {'status': 'skipped_accounting_mismatch', 'recomputed': True}
-
-        def remember(expected_files):
-            if freshness:
-                after = _artifact_basis(workspace)
-                if after == expected_files:
-                    freshness.remember(workspace, {**basis, 'files': after}, maps, accesses)
+                return skip_accounting_mismatch()
 
         if (locked_gift_summary == locked_snapshot.get('gift_summary')
                 and locked_activity_summary == locked_snapshot.get('activity_summary')):
@@ -1147,6 +1154,8 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
 
     processed = recomputed = failed = 0
     max_session_seconds = 0.0
+    accounting_mismatch_cached = 0
+    accounting_mismatch_seconds = {'cached': 0.0, 'recomputed': 0.0}
     done_positions: set[int] = set()
     pointer = 0
 
@@ -1166,7 +1175,7 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
             pointer += 1
 
     def absorb(outcome, entry, *, local):
-        nonlocal processed, recomputed, failed, max_session_seconds
+        nonlocal processed, recomputed, failed, max_session_seconds, accounting_mismatch_cached
         st = outcome.get('status', 'failed')
         counts[st] = counts.get(st, 0) + 1
         failed += int(st == 'failed')
@@ -1179,6 +1188,10 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
                     k: v for k, v in outcome.items() if k not in ('files', 'before', 'target')}})
         processed += 1
         seconds = outcome.get('seconds')
+        if st == ACCOUNTING_MISMATCH:
+            hit = bool(outcome.get('cached'))
+            accounting_mismatch_cached += int(hit)
+            accounting_mismatch_seconds['cached' if hit else 'recomputed'] += seconds or 0.0
         if seconds is not None:
             max_session_seconds = max(max_session_seconds, seconds)
 
@@ -1256,5 +1269,8 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         'counts': counts,
         'progress': {'processed': processed, 'candidates': len(work), 'freshness_enabled': freshness is not None,
                      'budget_exhausted': processed < len(work), 'recomputed': recomputed,
-                     'max_session_seconds': round(max_session_seconds, 3)},
+                     'max_session_seconds': round(max_session_seconds, 3),
+                     'accounting_mismatch_cached': accounting_mismatch_cached,
+                     'accounting_mismatch_worker_seconds': {
+                         key: round(seconds, 3) for key, seconds in accounting_mismatch_seconds.items()}},
     }
