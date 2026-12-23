@@ -24,6 +24,7 @@ from .gift_identity_overrides import OVERRIDE_FILE, apply_gift_identity_override
 from .live_share import atomic_json
 from .live_share_control import load_config, source_at_cutoff, verify_snapshot
 from .session_runner import read_remote_artifact, verify_remote
+from .warehouse import session_sealed_for_warehouse
 from .warehouse_backfill import (
     _atomic_write_bytes,
     _compute_final_artifacts,
@@ -156,8 +157,9 @@ def _apply(config, workflow, pending, transaction):
         verify_remote({**config, 'workspace': str(staged_workspace)})
     for name in FILES:
         _atomic_write_bytes(public / name, transaction['files'][name].encode())
-    workflow['final_artifacts'] = _compute_final_artifacts(workspace)
-    atomic_json(workspace / 'workflow.json', workflow)
+    if workflow.get('stage') != 'attention':
+        workflow['final_artifacts'] = _compute_final_artifacts(workspace)
+        atomic_json(workspace / 'workflow.json', workflow)
     pending.unlink()
 
 
@@ -270,8 +272,17 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
             except BlockingIOError:
                 return 'skipped_locked'
         workflow = json.loads(wf_path.read_text())
-        if workflow.get('stage') != 'completed':
+        stage = workflow.get('stage')
+        if stage not in ('completed', 'attention'):
             return 'skipped_not_completed'
+        state_path = workspace / 'state.json'
+        if stage == 'attention':
+            if state_path.is_symlink():
+                return 'skipped_workspace_mismatch'
+            if not state_path.is_file():
+                return 'skipped_missing_files'
+            if not session_sealed_for_warehouse(workflow, json.loads(state_path.read_text())):
+                return 'skipped_not_completed'
         config = load_config(cfg_path)
         if config.get('local_only') is not False or not config.get('remote') or not config.get('url'):
             return 'skipped_not_remote'
@@ -279,11 +290,13 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
             return 'skipped_target_changed'
         public = workspace / 'public'
         pending = workspace / 'identity_remote_pending.json'
-        paths = [cfg_path, wf_path, pending, public, *(public / name for name in FILES)]
+        paths = [cfg_path, wf_path, state_path, pending, public, *(public / name for name in FILES)]
         if Path(config['workspace']).resolve() != workspace.resolve() or any(p.is_symlink() for p in paths):
             return 'skipped_workspace_mismatch'
         if not all((public / name).is_file() for name in FILES):
             return 'skipped_missing_files'
+        if stage == 'attention' and not verify_snapshot(config, public_dir=public, validation_only=True)['valid']:
+            return 'skipped_unverified'
         if pending.exists():
             transaction = json.loads(pending.read_text())
             if transaction.get('identity_projection') != IDENTITY_PROJECTION:

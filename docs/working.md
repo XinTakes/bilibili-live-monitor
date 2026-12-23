@@ -1,5 +1,11 @@
 # 工作记录
 
+## 数仓入库与身份回填支持已封口 attention 场次
+
+- 解耦离线 AI 终审完成状态与数仓事件入库/页面身份回填：`warehouse sync`、`warehouse backfill-pages` 与 `warehouse backfill-remote-pages` 放行「`stage == "attention"` 且 `state.json` 已下播封口（`phase == "completed"` 或 `stop_intent == true`）」的场次，继续拒绝未封口（`phase == "live"`）或进行中场次。
+- `attention` 场次入库时不将 `transcript_basis` 标为 `finalized_music` / `finalized_talk`；日后若人工补齐终审并转为 `completed`，下一次 `sync` 在封口范围不变时原地刷新 `fact_transcripts` 与 `transcript_basis`，不动已入库的 `fact_events`。
+- 本地与远端回填对 `attention` 场次先核对既有快照是否通过原生校验（截点过期等未通过项记 `skipped_unverified` 跳过），且回填成功后不写 `workflow.json` 的 `final_artifacts`，避免干扰后续人工恢复终审。
+
 ## 早期 WAV 音频归档为 Opus
 
 - 扩展 `archive_media` 与 `recording_archive` 支持已完成场次的 `.wav` 音频归档：按 `Opus 32 kbps` 压缩写入 `archive/<name>.wav.opus` 并生成 `archive/<name>.wav.json` 回执，校验时长、声道、Opus 编码与完整解码且体积确实变小后才可把原 `.wav` 移入 Trash，历史场次 `offline/manifest.json`、`completed.json` 与 `workflow.json` 原样冻结不动。

@@ -271,3 +271,49 @@ def test_unified_pass_skips_shared_destinations(tmp_path):
     assert result['counts']['skipped_shared_destination'] == 2
     assert result['progress']['candidates'] == 0
     assert result['progress']['budget_exhausted'] is False
+
+
+def test_sealed_attention_remote_backfill_and_guards(tmp_path, monkeypatch):
+    gift = {'room_id': '1', 'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example_attn', 'batch_index': 0,
+                                     'num': 1, 'price': 2000, 'coin_type': 'gold'}}
+    source = {'items': [('gift', '2026-01-01T01:00:00+00:00', {**gift, 'author': 'B***', 'identity_status': 'unresolved'})]}
+    resolved = {'items': [('gift', '2026-01-01T01:00:00+00:00',
+                           {**gift, 'author': 'Unmasked Viewer', 'sender_uid': '22', 'identity_status': 'uid'})]}
+    run, publications, _ = _published_session(tmp_path, monkeypatch, source, resolved)
+    wf_raw = json.dumps({'stage': 'attention', 'last_error': 'timeout'})
+    (tmp_path / 'workflow.json').write_text(wf_raw)
+
+    # 1) 缺 state.json -> skipped_missing_files
+    assert run() == 'skipped_missing_files'
+
+    # 2) 未封口 state.phase=live -> skipped_not_completed
+    (tmp_path / 'state.json').write_text(json.dumps({'phase': 'live'}))
+    assert run() == 'skipped_not_completed'
+
+    # 3) 已封口但快照校验不通过 -> skipped_unverified
+    (tmp_path / 'state.json').write_text(json.dumps({'phase': 'completed', 'stop_intent': True}))
+    with monkeypatch.context() as m:
+        m.setattr(backfill, 'verify_snapshot', lambda *args, **kw: {'valid': False, 'errors': ['stale_or_incorrect_cutoff']})
+        assert run() == 'skipped_unverified'
+
+    # 4) 已封口且快照有效 -> 正常发布，且 _apply 不改写 attention 的 workflow.json
+    assert run(execute=False) == 'would_publish'
+    assert run(execute=True) == 'published'
+    assert len(publications) == 1
+    assert 'Unmasked Viewer' in publications[0]['index.html']
+
+    # 验证真实 _apply 对 attention 场次不写 final_artifacts
+    public = tmp_path / 'public'
+    cfg = json.loads((tmp_path / 'config.json').read_text())
+    tx = {'target': [cfg['remote'], cfg['url']],
+          'config_hash': backfill._hash((tmp_path / 'config.json').read_bytes()),
+          'before': {name: backfill._hash((public / name).read_bytes()) for name in backfill.FILES},
+          'files': publications[0]}
+    pending = tmp_path / 'identity_remote_pending.json'
+    backfill._write_pending(pending, tx)
+    monkeypatch.setattr(backfill, 'read_remote_artifact', lambda _, name: (public / name).read_bytes())
+    monkeypatch.setattr(backfill, '_publish', lambda *_: None)
+    monkeypatch.setattr(backfill, 'verify_remote', lambda *_: None)
+    backfill._apply(cfg, json.loads(wf_raw), pending, tx)
+    assert not pending.exists()
+    assert (tmp_path / 'workflow.json').read_text() == wf_raw
