@@ -2548,3 +2548,186 @@ def test_multimonth_guard_buy_output_matches_order_total_and_fallback():
     tl_by_uid = {e['raw_uid']: e for e in tl_evs}
     assert (tl_by_uid[880004]['paid_milli_yuan'], tl_by_uid[880004]['output_milli_yuan']) == (2016000, 2016000)
     assert (tl_by_uid[880005]['paid_milli_yuan'], tl_by_uid[880005]['output_milli_yuan']) == (594000, 594000)
+
+
+def test_sealed_attention_session_ingest_backfill_and_transcript_upgrade(tmp_path: Path):
+    """已下播封口的 attention 场次可入库（含默认头像盲盒榜单归属）并回填，未封口拒入，终审完成后原地刷新转写。"""
+    db_path = tmp_path / 'attn_monitor.sqlite3'
+    wh_path = tmp_path / 'attn_wh.sqlite3'
+    sessions_dir = tmp_path / 'sessions'
+    sessions_dir.mkdir()
+    _create_source_db(db_path)
+
+    boss_uid = 990101
+    noface = 'https://i0.hdslb.com/bfs/face/member/noface.jpg'
+    start_ts = 1798500000.0
+    cutoff_ts = start_ts + 300.0
+    t_gift = start_ts + 60.0
+
+    with sqlite3.connect(db_path) as db:
+        # 1) 在另一房通过实名点赞让数仓认识 boss_uid
+        _insert_raw(db, '654321', start_ts + 10, {
+            'cmd': 'LIKE_INFO_V3_CLICK',
+            'data': {'uid': boss_uid, 'uname': '测试观众甲', 'uinfo': {'uid': boss_uid, 'base': {'name': '测试观众甲'}}},
+        })
+        # 2) 在 123456 匿名送默认头像盲盒（无 md5 / 无唯一头像），前后由 ONLINE_RANK_V3 榜单跳变闭合
+        _insert_raw(db, '123456', t_gift - 10, _pb_rank_packet([
+            (boss_uid, '测试观众甲', noface, 100, 10),
+        ]))
+        _insert_raw(db, '123456', t_gift, _pb_gift_packet(
+            uid=0, uname='测***', face=noface, gift_id=36383, gift_name='凯旋旌旗',
+            num=2, price=26000, total_coin=50000, coin_type='gold',
+            tid='tid_attn_blind_01', timestamp=int(t_gift),
+            blind_orig_name='测试盲盒', blind_orig_price=25000,
+        ))
+        _insert_raw(db, '123456', t_gift + 5, _pb_rank_packet([
+            (boss_uid, '测试观众甲', noface, 620, 10),
+        ]))
+        _insert_timeline_gift(
+            db, '123456', t_gift, author='测***', event_type='SEND_GIFT_V2',
+            event_id='tid_attn_blind_01', gift_id='36383', gift_name='凯旋旌旗',
+            num=2, price=26000, total_coin=50000, coin_type='gold',
+            blind_gift={'original_gift_id': 32000, 'original_gift_name': '测试盲盒', 'original_gift_price': 25000},
+        )
+
+    # A) 已封口 attention 音乐场（含 offline_segments 与未完成终审的标注）
+    ws_sealed = _create_completed_session(
+        sessions_dir, '01_sealed_attn', db_path, '123456', start_ts, cutoff_ts,
+        local_only=True, stage='attention', song_title='未登记测试曲',
+        segments=[(1, start_ts + 20, start_ts + 80, '测试歌词一行')],
+    )
+    off_seg = {
+        'room_id': '123456', 'seq': 1, 'start_utc': iso(start_ts + 20),
+        'end_utc': iso(start_ts + 80), 'text': '测试歌词一行', 'is_final': True, 'status': 'done',
+    }
+    off_path = ws_sealed / 'offline_segments.json'
+    atomic_json(off_path, [off_seg])
+    sealed_cfg = json.loads((ws_sealed / 'config.json').read_text())
+    sealed_cfg['approved_songs'] = []
+    sealed_cfg['offline_segments'] = str(off_path)
+    atomic_json(ws_sealed / 'config.json', sealed_cfg)
+    atomic_json(ws_sealed / 'workflow.json', {
+        'stage': 'attention', 'cutoff': cutoff_ts,
+        'last_error': '离线收尾自动推进预算已用尽，保留现场等待人工处理',
+    })
+    export_snapshot(load_config(ws_sealed / 'config.json'))
+    wf_sealed_before = (ws_sealed / 'workflow.json').read_bytes()
+
+    # B) 未封口 attention 场（state.phase == 'live'，无 stop_intent）-> 必须被数仓与回填拒绝
+    ws_unsealed = _create_completed_session(
+        sessions_dir, '02_unsealed_attn', db_path, '123456', start_ts + 500, start_ts + 700,
+        local_only=True, stage='attention',
+    )
+    atomic_json(ws_unsealed / 'state.json', {'phase': 'live', 'cutoff': start_ts + 700})
+    atomic_json(ws_unsealed / 'workflow.json', {'stage': 'attention', 'last_error': 'RuntimeError: TimeoutError'})
+
+    # C) 已封口但快照过期的 attention 场 -> 数仓可入库，但页面回填必须 skipped_unverified 不抛错
+    ws_stale = _create_completed_session(
+        sessions_dir, '03_stale_attn', db_path, '123456', start_ts + 1000, start_ts + 1200,
+        local_only=True, stage='attention',
+    )
+    atomic_json(ws_stale / 'workflow.json', {'stage': 'attention', 'cutoff': start_ts + 1200})
+    atomic_json(ws_stale / 'state.json', {'phase': 'completed', 'stop_intent': True, 'cutoff': start_ts + 1250})
+
+    sync1 = sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
+    assert sync1['sessions']['ingested'] == 2
+    assert sync1['sessions']['skipped_not_completed'] == 1
+    with sqlite3.connect(wh_path) as wh:
+        basis_before = wh.execute(
+            "SELECT transcript_basis FROM dim_sessions WHERE session_key = '01_sealed_attn'"
+        ).fetchone()[0]
+        assert basis_before == 'offline_asr'
+        assert wh.execute(
+            "SELECT song_title FROM fact_transcripts WHERE session_key = '01_sealed_attn' AND seq = 1"
+        ).fetchone() == (None,)
+        assert wh.execute(
+            "SELECT inferred_uid, inference_method FROM fact_events WHERE session_key = '01_sealed_attn' AND kind = 'gift'"
+        ).fetchone() == (boss_uid, 'blind_box_rank_window')
+        assert wh.execute(
+            "SELECT 1 FROM dim_sessions WHERE session_key = '02_unsealed_attn'"
+        ).fetchone() is None
+        events_before = wh.execute(
+            "SELECT * FROM fact_events WHERE session_key = '01_sealed_attn'"
+        ).fetchall()
+
+    # 回填：01_sealed_attn 更新页面且不写 workflow.json.final_artifacts；02 被拒；03 记 skipped_unverified
+    exe = backfill_local_pages(wh_path, [sessions_dir], execute=True)
+    assert exe['counts']['updated'] == 1
+    assert exe['counts']['skipped_not_completed'] == 1
+    assert exe['counts']['skipped_unverified'] == 1
+    snap_after = json.loads((ws_sealed / 'public/snapshot.json').read_text())
+    assert [(r['name'], r['value_yuan']) for r in snap_after['gift_summary']] == [('测试观众甲', 52.0)]
+    assert (ws_sealed / 'workflow.json').read_bytes() == wf_sealed_before
+    assert 'final_artifacts' not in json.loads((ws_sealed / 'workflow.json').read_text())
+
+    # 人工补齐终审后变为 completed -> 下一次 sync 原地刷新 fact_transcripts 与 transcript_basis，不动 fact_events
+    from bilibili_live_monitor.song_sources import register_source
+
+    src_json = tmp_path / 'song_source.json'
+    src_json.write_text(json.dumps({
+        'data': {'results': [{
+            'title': '未登记测试曲 歌词', 'url': 'https://example.test/lyrics', 'markdown': '测试歌词一行',
+        }]}
+    }, ensure_ascii=False))
+    register_source(ws_sealed, '未登记测试曲', src_json, 0)
+    (ws_sealed / 'finalize').mkdir(exist_ok=True)
+    atomic_json(ws_sealed / 'finalize/completed.json', {'status': 'completed'})
+    atomic_json(ws_sealed / 'workflow.json', {'stage': 'completed', 'cutoff': cutoff_ts})
+    sync2 = sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
+    assert sync2['sessions']['refreshed_music_transcript'] == 1
+    assert sync2['sessions']['refreshed_music_rows'] == 1
+    assert sync2['sessions']['ingested'] == 0
+    with sqlite3.connect(wh_path) as wh:
+        assert wh.execute(
+            "SELECT transcript_basis FROM dim_sessions WHERE session_key = '01_sealed_attn'"
+        ).fetchone() == ('finalized_music',)
+        assert wh.execute(
+            "SELECT song_title FROM fact_transcripts WHERE session_key = '01_sealed_attn' AND seq = 1"
+        ).fetchone() == ('未登记测试曲',)
+        assert wh.execute(
+            "SELECT * FROM fact_events WHERE session_key = '01_sealed_attn'"
+        ).fetchall() == events_before
+
+    # 再次 sync 幂等，不重复刷新
+    sync3 = sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
+    assert sync3['sessions']['refreshed_music_transcript'] == 0
+    assert sync3['sessions']['ingested'] == 0
+
+
+def test_completed_offline_asr_music_without_reviews_short_circuits_projection(tmp_path: Path, monkeypatch):
+    """无 AI 终审产物的 completed + offline_asr 音乐场再次 sync 必须短路，不重复投影源库。"""
+    db_path = tmp_path / 'plain_music.sqlite3'
+    wh_path = tmp_path / 'plain_music_wh.sqlite3'
+    sessions_dir = tmp_path / 'sessions'
+    sessions_dir.mkdir()
+    _create_source_db(db_path)
+
+    start_ts = 1798600000.0
+    cutoff_ts = start_ts + 200.0
+    ws = _create_completed_session(
+        sessions_dir, '01_plain_offline_music', db_path, '123456', start_ts, cutoff_ts,
+        local_only=True, stage='completed',
+    )
+    off_path = ws / 'offline_segments.json'
+    atomic_json(off_path, [{
+        'room_id': '123456', 'seq': 1, 'start_utc': iso(start_ts + 10),
+        'end_utc': iso(start_ts + 40), 'text': '纯离线识别无标注', 'is_final': True, 'status': 'done',
+    }])
+    cfg = json.loads((ws / 'config.json').read_text())
+    cfg['offline_segments'] = str(off_path)
+    atomic_json(ws / 'config.json', cfg)
+    atomic_json(ws / 'annotations.json', {'reviews': [], 'completed_followups': [], 'song_requests': []})
+
+    first = sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
+    assert first['sessions']['ingested'] == 1
+    with sqlite3.connect(wh_path) as wh:
+        assert wh.execute(
+            "SELECT transcript_basis FROM dim_sessions WHERE session_key = '01_plain_offline_music'"
+        ).fetchone() == ('offline_asr',)
+
+    import bilibili_live_monitor.warehouse as wh_mod
+
+    monkeypatch.setattr(wh_mod, '_project_transcripts', lambda *_a, **_kw: pytest.fail('不应重复投影'))
+    second = sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
+    assert second['sessions']['skipped_already_ingested'] == 1
+    assert second['sessions']['refreshed_music_transcript'] == 0

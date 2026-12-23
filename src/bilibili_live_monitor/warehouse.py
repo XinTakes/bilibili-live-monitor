@@ -17,7 +17,7 @@ from typing import Any
 
 from .annotation_history import read_annotations
 from .live_share import fingerprint
-from .live_share_control import load_config, read_session_source, scope_source
+from .live_share_control import frozen_identity, load_config, read_session_source, scope_source
 from .song_sources import verified_titles
 from .time_utils import epoch, iso
 from .transcript_corrections import correction_context
@@ -1162,15 +1162,31 @@ def _compute_session_key(config: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
-def _transcript_basis(config: dict[str, Any], has_verified_reviews: bool, talk_verified: bool) -> str:
+def session_sealed_for_warehouse(workflow: dict[str, Any], state: dict[str, Any]) -> bool:
+    """已完成终审，或已下播封口并停在 attention 的场次可进入数仓与身份回填。"""
+    stage = workflow.get('stage')
+    if stage == 'completed':
+        return True
+    if stage == 'attention':
+        return isinstance(state, dict) and frozen_identity(state)
+    return False
+
+
+def _transcript_basis(
+    config: dict[str, Any],
+    has_verified_reviews: bool,
+    talk_verified: bool,
+    *,
+    stage: str = 'completed',
+) -> str:
     mode = config.get('content_mode', 'music')
     workspace = Path(config['workspace'])
     if mode == 'talk':
-        if talk_verified:
+        if stage == 'completed' and talk_verified:
             return 'finalized_talk'
         return 'offline_asr' if config.get('offline_segments') else 'realtime_asr'
     if config.get('offline_segments'):
-        if (workspace / 'finalize/completed.json').is_file() or has_verified_reviews:
+        if stage == 'completed' and ((workspace / 'finalize/completed.json').is_file() or has_verified_reviews):
             return 'finalized_music'
         return 'offline_asr'
     return 'realtime_asr'
@@ -1305,12 +1321,15 @@ def _plan_session_ingest(
     wf_path = session_dir / 'workflow.json'
     cfg_path = session_dir / 'config.json'
     state_path = session_dir / 'state.json'
-    if not (wf_path.is_file() and cfg_path.is_file() and state_path.is_file()):
+    if (any(p.is_symlink() for p in (wf_path, cfg_path, state_path))
+            or not (wf_path.is_file() and cfg_path.is_file() and state_path.is_file())):
         return {'status': 'skipped_incomplete'}, None
 
     workflow = json.loads(wf_path.read_text())
-    if workflow.get('stage') != 'completed':
+    state_data = json.loads(state_path.read_text())
+    if not session_sealed_for_warehouse(workflow, state_data):
         return {'status': 'skipped_not_completed'}, None
+    stage = str(workflow.get('stage') or '')
 
     config = load_config(cfg_path)
     db_path = Path(config['database'])
@@ -1323,15 +1342,40 @@ def _plan_session_ingest(
         (skey,),
     ).fetchone()
     current = existing is not None and existing[0] == EXTRACTOR_VERSION and not force_reingest
-    if current and not (existing[1] in ('realtime_asr', 'offline_asr') and config.get('content_mode') == 'talk'
-                        and config.get('talk_finalize')):
+    can_refresh_talk = (
+        current and stage == 'completed'
+        and existing[1] in ('realtime_asr', 'offline_asr')
+        and config.get('content_mode') == 'talk'
+        and (bool(config.get('talk_finalize')) or (existing[1] == 'realtime_asr' and bool(config.get('offline_segments'))))
+    )
+    def _has_music_finalization_signal() -> bool:
+        if (session_dir / 'finalize/completed.json').is_file():
+            return True
+        ann_path = session_dir / 'annotations.json'
+        if not ann_path.is_file() or ann_path.is_symlink():
+            return False
+        try:
+            data = json.loads(ann_path.read_text())
+        except (OSError, ValueError):
+            return False
+        return isinstance(data, dict) and bool(data.get('reviews'))
+
+    can_refresh_music = (
+        current and stage == 'completed'
+        and existing[1] in ('realtime_asr', 'offline_asr')
+        and config.get('content_mode', 'music') == 'music'
+        and bool(config.get('offline_segments'))
+        and (existing[1] == 'realtime_asr' or _has_music_finalization_signal())
+    )
+    if current and not (can_refresh_talk or can_refresh_music):
         return {'status': 'skipped_already_ingested', 'session_key': skey}, None
 
-    talk_rows = _completed_talk_rows(config)
-    if current and talk_rows is None:
+    talk_rows = _completed_talk_rows(config) if stage == 'completed' else None
+    if current and can_refresh_talk and talk_rows is None and not (
+        existing[1] == 'realtime_asr' and bool(config.get('offline_segments'))
+    ):
         return {'status': 'skipped_already_ingested', 'session_key': skey}, None
 
-    state_data = json.loads(state_path.read_text())
     start_ts = epoch(config['start_utc'])
     cutoff_ts = min(float(state_data.get('cutoff', state_data.get('last_live_at', start_ts))), float(config['deadline']))
     if cutoff_ts < start_ts:
@@ -1341,16 +1385,21 @@ def _plan_session_ingest(
     if current and (start_ts, cutoff_ts) == existing[2:]:
         if defer_talk_refresh:
             return {'status': '_defer_talk_refresh'}, None
-        transcript_rows, _ = _project_transcripts(config, skey, start_ts, cutoff_ts, talk_rows)
+        transcript_rows, has_verified_reviews = _project_transcripts(config, skey, start_ts, cutoff_ts, talk_rows)
+        new_basis = _transcript_basis(config, has_verified_reviews, talk_rows is not None, stage=stage)
+        if new_basis == existing[1]:
+            return {'status': 'skipped_already_ingested', 'session_key': skey}, None
         with wh:
-            changed = wh.execute('''UPDATE dim_sessions SET transcript_basis = 'finalized_talk', ingested_at_utc = ?
+            changed = wh.execute('''UPDATE dim_sessions SET transcript_basis = ?, ingested_at_utc = ?
                 WHERE session_key = ? AND extractor_version = ? AND transcript_basis = ?
-                AND start_ts = ? AND cutoff_ts = ?''', (utc_now_iso(), skey, *existing)).rowcount
+                AND start_ts = ? AND cutoff_ts = ?''', (new_basis, utc_now_iso(), skey, *existing)).rowcount
             if changed:
                 wh.execute('DELETE FROM fact_transcripts WHERE session_key = ?', (skey,))
                 _insert_transcripts(wh, transcript_rows)
         if changed:
-            return {'status': 'refreshed_talk_transcript', 'session_key': skey, 'transcripts': len(transcript_rows)}, None
+            if new_basis == 'finalized_talk' or config.get('content_mode') == 'talk':
+                return {'status': 'refreshed_talk_transcript', 'session_key': skey, 'transcripts': len(transcript_rows)}, None
+            return {'status': 'refreshed_music_transcript', 'session_key': skey, 'transcripts': len(transcript_rows)}, None
         return {'status': 'skipped_already_ingested', 'session_key': skey}, None
 
     source_instance = source_by_db.get(resolved_db) or ('anonymous' if config.get('local_only') else 'account')
@@ -1369,6 +1418,7 @@ def _plan_session_ingest(
 
     return None, {
         'config': config,
+        'stage': stage,
         'talk_rows': talk_rows,
         'skey': skey,
         'resolved_db': str(resolved_db),
@@ -1568,7 +1618,9 @@ def _commit_extracted_session(
         *(r[3] for r in existing_room_rows),
     ])
 
-    basis = _transcript_basis(config, has_verified_reviews, talk_rows is not None)
+    basis = _transcript_basis(
+        config, has_verified_reviews, talk_rows is not None, stage=spec.get('stage', 'completed'),
+    )
     now_str = utc_now_iso()
 
     with wh:
@@ -2557,6 +2609,8 @@ def sync_warehouse(
             'ingested': 0,
             'refreshed_talk_transcript': 0,
             'refreshed_talk_rows': 0,
+            'refreshed_music_transcript': 0,
+            'refreshed_music_rows': 0,
             'skipped_already_ingested': 0,
             'skipped_not_completed': 0,
             'skipped_incomplete': 0,
@@ -2572,6 +2626,8 @@ def sync_warehouse(
             session_stats[status] = session_stats.get(status, 0) + 1
             if status == 'refreshed_talk_transcript':
                 session_stats['refreshed_talk_rows'] += res['transcripts']
+            elif status == 'refreshed_music_transcript':
+                session_stats['refreshed_music_rows'] += res['transcripts']
             elif status == 'ingested':
                 ingested_session_keys.append(res['session_key'])
                 session_stats['ingested_transcripts'] += res['transcripts']
@@ -2633,7 +2689,7 @@ def sync_warehouse(
                         registry=registry, defer_talk_refresh=False,
                     )
                 if quick_res is not None:
-                    # 快速转写刷新（refreshed_talk_transcript）依赖前序已入库场次及原顺序
+                    # 快速转写刷新（talk/music）依赖前序已入库场次及原顺序
                     _record_session_result(quick_res)
                 elif spec is not None:
                     if spec['skey'] in planned_keys:

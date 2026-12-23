@@ -80,6 +80,38 @@ def test_per_file_failure_preserves_original_and_other_files_continue(tmp_path, 
     assert source.exists() and source2.exists()
 
 
+def test_batch_keeps_preceding_original_until_dependent_worker_finishes(tmp_path, monkeypatch):
+    root, first, first_row = fixture(tmp_path / 'a')
+    other, later, later_row = fixture(tmp_path / 'b')
+    first_done = threading.Event()
+    process = daily.process
+
+    def encode(item, locks):
+        if item['source'] == str(first):
+            accepted(first, first_row)
+        else:
+            assert first_done.wait(timeout=5)
+            first.read_bytes()  # A later segment may still open a preceding original.
+            accepted(later, later_row)
+        return {'source': item['source'], 'status': 'archived'}
+
+    def track_process(item, locks, *, trash_originals):
+        outcome = process(item, locks, trash_originals=trash_originals)
+        if item['source'] == str(first):
+            first_done.set()
+        return outcome
+
+    monkeypatch.setattr(daily, 'process', track_process)
+    monkeypatch.setattr(archive, 'encode', encode)
+    monkeypatch.setattr(archive, 'no_writer', lambda *_: None)
+    monkeypatch.setattr(archive, 'verify_output', lambda *_: {})
+    monkeypatch.setattr(archive, 'command', lambda args: __import__('pathlib').Path(args[1]).unlink())
+    result = daily.run([root, other], execute=True, workers=2, trash_originals=True,
+                       report_dir=tmp_path / 'reports')
+    assert result['complete'] and result['counts'] == {'trashed': 2}
+    assert not first.exists() and not later.exists()
+
+
 def test_corrupt_archive_never_trashed(tmp_path, monkeypatch):
     root, source, row = fixture(tmp_path)
     accepted(source, row)

@@ -54,7 +54,7 @@ bili-live warehouse backfill-pages \
 
 ## 本地匿名看板回填五条硬边界
 
-1. **范围限定**：仅处理 `workflow.json` 为 `stage == "completed"` **且** `config.json` 为 `local_only == true` 的场次；直播中、收尾中或带远端发布的场次一律跳过。
+1. **范围限定**：仅处理 `workflow.json` 为 `stage == "completed"` 或「`stage == "attention"` 且 `state.json` 已下播封口（`phase == "completed"` 或 `stop_intent == true`）且现有快照通过原生校验」，同时 `config.json` 为 `local_only == true` 的场次；直播中、未封口、收尾中或带远端发布的场次一律跳过。对 `attention` 场次回填不写 `workflow.json` 的 `final_artifacts`。
 2. **只读内存叠加**：回填时只读读取源库与数仓，在内存副本上合并同一已解出 `uid` 的送礼汇总（展示最新非打码昵称），并将尚未露真身但带独立 `clue_md5` 的同名打码送礼人拆分为 `某*** #a1b2` 短后缀，避免不同观众按同首字误并。
 3. **不伪造历史待跟进**：仅更新 `gift_summary`（每人送礼汇总）与 `activity_summary`（含单曲去重送礼人数 `gift_users`），原场已封口的 `followups`（灯牌与盲盒点歌跟进）保持不变。
 4. **差量触发**：重算结果与磁盘现有 `public/snapshot.json` 一致时记为 `unchanged` 跳过，不触碰锁或静态文件。
@@ -62,6 +62,6 @@ bili-live warehouse backfill-pages \
 
 ## 已发布场次回填
 
-`bili-live warehouse backfill-remote-pages --warehouse /PRIVATE/warehouse.sqlite3 --session-root /PRIVATE/live_sessions` 只读预演。`--execute` 为已完成的远端场次计算一次身份归属，并把合并结果直接写进公开的 HTML 和 JSON：已解出的账号显示数仓里的最新非打码昵称，包括只在其他场次露出过的昵称；未解出的事件保持采集原样，汇总里沿用原有的打码昵称或合计行。本地网关与公开页渲染同一份汇总，不按访问者替换昵称。时间、礼物总计和点歌跟进不变。先校验候选，再发布并读回两文件，最后更新本地。若传输中断，私有 `identity_remote_pending.json` 保留可重试候选；旧规则生成的候选留待检查，不自动续跑。
+`bili-live warehouse backfill-remote-pages --warehouse /PRIVATE/warehouse.sqlite3 --session-root /PRIVATE/live_sessions` 只读预演。`--execute` 为已完成或已下播封口（`stage == "attention"` 且 `state.json` 已封口、快照通过原生校验）的远端场次计算一次身份归属，并把合并结果直接写进公开的 HTML 和 JSON：已解出的账号显示数仓里的最新非打码昵称，包括只在其他场次露出过的昵称；未解出的事件保持采集原样，汇总里沿用原有的打码昵称或合计行。对 `attention` 场次不修改 `workflow.json` 的 `final_artifacts`。本地网关与公开页渲染同一份汇总，不按访问者替换昵称。时间、礼物总计和点歌跟进不变。先校验候选，再发布并读回两文件，最后更新本地。若传输中断，私有 `identity_remote_pending.json` 保留可重试候选；旧规则生成的候选留待检查，不自动续跑。
 
 人工归属保存在当前场次工作区的 `gift_identity_overrides.json`（不放入 `public/`）。格式为 `{"schema_version":1,"room_id":"123456","session_start":"2030-01-01T00:00:00+00:00","cutoff":"2030-01-01T01:00:00+00:00","assignments":[{"uid":"880001","name":"示例昵称","transactions":[["example-order",0]]}]}`。按订单 ID 和包内索引匹配；重跑时应用到同一份送礼汇总，公开页与本地页同时生效。无匹配、重复订单、范围不符或与已有归属冲突时，该场改用自动归属，在命令结果的 `fallbacks` 中列出并记录警告，不阻塞发布。候选会记下生成时人工归属文件的指纹；续跑前文件已变化则停止并报告 `skipped_override_changed`，确认后再处理待发布候选。

@@ -1,5 +1,12 @@
 # 工作记录
 
+## 数仓入库与身份回填支持已封口 attention 场次
+
+- 解耦离线 AI 终审完成状态与数仓事件入库/页面身份回填：`warehouse sync`、`warehouse backfill-pages` 与 `warehouse backfill-remote-pages` 放行「`stage == "attention"` 且 `state.json` 已下播封口（`phase == "completed"` 或 `stop_intent == true`）」的场次，继续拒绝未封口（`phase == "live"`）或进行中场次。
+- `attention` 场次入库时不将 `transcript_basis` 标为 `finalized_music` / `finalized_talk`；日后若人工补齐终审并转为 `completed`，下一次 `sync` 在封口范围不变时原地刷新 `fact_transcripts` 与 `transcript_basis`，不动已入库的 `fact_events`。
+- 本地与远端回填对 `attention` 场次先核对既有快照是否通过原生校验（截点过期等未通过项记 `skipped_unverified` 跳过），且回填成功后不写 `workflow.json` 的 `final_artifacts`，避免干扰后续人工恢复终审。
+- 当 `attention` 场次因 `offline_review` 在本地导出草稿而远端仍停留在下播末版（`phase == "live"`）时，`warehouse_remote_backfill` 以远端现网页面为基底独立就地修补 `gift_summary` 与区间送礼人数，并同步更新本地快照，不把未完成终审的本地草稿覆盖到公开页。
+
 ## 早期 WAV 音频归档为 Opus
 
 - 扩展 `archive_media` 与 `recording_archive` 支持已完成场次的 `.wav` 音频归档：按 `Opus 32 kbps` 压缩写入 `archive/<name>.wav.opus` 并生成 `archive/<name>.wav.json` 回执，校验时长、声道、Opus 编码与完整解码且体积确实变小后才可把原 `.wav` 移入 Trash，历史场次 `offline/manifest.json`、`completed.json` 与 `workflow.json` 原样冻结不动。
@@ -1003,6 +1010,7 @@
 ## 每日录像归档（2026-11-09）
 
 - 新入口：`python -m bilibili_live_monitor.archive_daily`。
+- 批量归档先并行转码和验证，再在同一组归档锁内移走已验证原片，避免后续分段回读前序解码参数时找不到原片。
 - 参数：可重复 `--sessions-root`、`--workers {1,2}`（默认2）、`--trash-originals`、`--execute`、`--report-dir`、可选 `--max-files`。
 - 执行：全部root共锁、跨root去重、未完成引用/身份冲突跳过、逐文件压缩/验收/Trash、JSON计划与进度、失败继续及非零退出；原直播收尾独立。
 - 验证：40项归档/每日任务定向测试、945项全套Python测试及Ruff通过；覆盖双worker实际并发、多root锁、恢复幂等、只读预演、失败保留与损坏成品拒绝清理。真实生产部署与回填状态保存在私有overlay。
@@ -1111,6 +1119,7 @@
 
 - `warehouse backfill-pages` 一次遍历同时路由两类场次：`local_only=true` 走本地看板回填，已发布场次（`local_only=false` 且配置 remote/url）走远程发布分支；配置缺失或损坏计入 `skipped_local_entry_error`。远程分支沿用同一条解析管线：礼物叠加之后追加匿名弹幕 CRC32 实名叠加（不影响礼物汇总，仅保持口径一致），并补齐 `_load_crc_index`。
 - 未处理优先：有 freshness 收据的场次排进轮转，无收据的场次排最前，新场次不再等待轮转位置。freshness 关闭时保持纯轮转语义。
+- 本地场次因账目不一致而保守跳过时，允许用同一组输入和身份依赖验证跳过收据；命中仍计入 `skipped_accounting_mismatch`，不写页面。进度另记跳过缓存命中数和命中／重算累计 worker 耗时。输入变化时恢复正常校验，旧成功收据保持有效。
 - 新增 `--workers N`（默认 1）：多进程并行处理场次。父进程先写好 freshness `key.json`（`ensure_key`）再派生 worker；断点只对已有收据的场次推进。远程发布的异常按场次容错计入 `remote_failed`，本地写回回滚的 `ValueError` 仍整轮上抛。
 - `_SummaryInput` 重构为单遍扫描 `fingerprint_and_source(decode=)`：warm 路径 `decode=False` 只做字节哈希不解码，freshness 未失效时不再付出 json 解析代价；失效或冷路径同遍完成哈希与解码。指纹字节流与旧实现完全一致（SQL 顺序 raw→items）。
 - 解码改用 orjson（`json_loads`，解析失败或未安装时退回标准库）；所有身份/指纹编码仍用标准库 `json.dumps` 保证字节稳定。依赖加入 pyproject。

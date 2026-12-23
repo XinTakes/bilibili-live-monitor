@@ -364,15 +364,31 @@ def test_interactive_gift_session_backfills_and_handles_corrupt_packet(tmp_path)
     assert run()['counts']['fresh'] == 2
 
 
-def test_pre_interactive_snapshot_skips_accounting_mismatch_and_keeps_guard(archive):
+def test_pre_interactive_snapshot_caches_accounting_mismatch_and_keeps_guard(archive, monkeypatch):
     source, warehouse, page, cache, run = archive
     before = (page / 'public/snapshot.json').read_bytes()
     # 模拟 PR 引入互动礼统计前生成的旧快照：快照未计入互动礼，但源库 raw_events 中存在该事件。
     with sqlite3.connect(source) as db:
         _insert_raw(db, '123', START + 30, _interactive_packet('88003', uid=9003, name='互动丙', price=99900))
+    assert run()['counts']['skipped_accounting_mismatch'] == 1
+    assert not list(cache.iterdir())
     res = run(execute=True)
     assert res['counts']['skipped_accounting_mismatch'] == 1
+    assert res['progress']['recomputed'] == 1 and res['progress']['accounting_mismatch_cached'] == 0
+    with monkeypatch.context() as m:
+        def no_recompute(*_args, **_kwargs):
+            pytest.fail('cached mismatch recomputed its gift summary')
+
+        m.setattr(bf, '_recompute_summaries', no_recompute)
+        warm = run(execute=True)
+    assert warm['counts']['skipped_accounting_mismatch'] == 1 and warm['counts']['fresh'] == 0
+    assert warm['progress']['recomputed'] == 0 and warm['progress']['accounting_mismatch_cached'] == 1
     assert (page / 'public/snapshot.json').read_bytes() == before
+
+    _insert_identity(warehouse, 789, CLUE, '1234abcd', '测试身份')
+    changed = run(execute=True)
+    assert changed['counts']['skipped_accounting_mismatch'] == changed['progress']['recomputed'] == 1
+    assert run()['progress']['accounting_mismatch_cached'] == 1
 
     # 若件数偏差无法由互动礼完全解释，必须继续抛错而非静默跳过。
     snap = json.loads(before)

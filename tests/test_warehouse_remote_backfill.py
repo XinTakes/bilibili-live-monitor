@@ -271,3 +271,245 @@ def test_unified_pass_skips_shared_destinations(tmp_path):
     assert result['counts']['skipped_shared_destination'] == 2
     assert result['progress']['candidates'] == 0
     assert result['progress']['budget_exhausted'] is False
+
+
+def test_sealed_attention_remote_backfill_and_guards(tmp_path, monkeypatch):
+    gift = {'room_id': '1', 'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example_attn', 'batch_index': 0,
+                                     'num': 1, 'price': 2000, 'coin_type': 'gold'}}
+    source = {'items': [('gift', '2026-01-01T01:00:00+00:00', {**gift, 'author': 'B***', 'identity_status': 'unresolved'})]}
+    resolved = {'items': [('gift', '2026-01-01T01:00:00+00:00',
+                           {**gift, 'author': 'Unmasked Viewer', 'sender_uid': '22', 'identity_status': 'uid'})]}
+    run, publications, _ = _published_session(tmp_path, monkeypatch, source, resolved)
+    wf_raw = json.dumps({'stage': 'attention', 'last_error': 'timeout'})
+    (tmp_path / 'workflow.json').write_text(wf_raw)
+
+    # 1) 缺 state.json -> skipped_missing_files
+    assert run() == 'skipped_missing_files'
+
+    # 2) 未封口 state.phase=live -> skipped_not_completed
+    (tmp_path / 'state.json').write_text(json.dumps({'phase': 'live'}))
+    assert run() == 'skipped_not_completed'
+
+    # 3) 已封口但快照校验不通过 -> skipped_unverified
+    (tmp_path / 'state.json').write_text(json.dumps({'phase': 'completed', 'stop_intent': True}))
+    with monkeypatch.context() as m:
+        m.setattr(backfill, 'verify_snapshot', lambda *args, **kw: {'valid': False, 'errors': ['stale_or_incorrect_cutoff']})
+        assert run() == 'skipped_unverified'
+
+    # 4) 已封口且快照有效 -> 正常发布，且 _apply 不改写 attention 的 workflow.json
+    public = tmp_path / 'public'
+    monkeypatch.setattr(backfill, 'read_remote_artifact', lambda _, name: (public / name).read_bytes())
+    assert run(execute=False) == 'would_publish'
+    assert run(execute=True) == 'published'
+    assert len(publications) == 1
+    assert 'Unmasked Viewer' in publications[0]['index.html']
+
+    # 验证真实 _apply 对 attention 场次不写 final_artifacts
+    cfg = json.loads((tmp_path / 'config.json').read_text())
+    tx = {'target': [cfg['remote'], cfg['url']],
+          'config_hash': backfill._hash((tmp_path / 'config.json').read_bytes()),
+          'before': {name: backfill._hash((public / name).read_bytes()) for name in backfill.FILES},
+          'files': publications[0]}
+    pending = tmp_path / 'identity_remote_pending.json'
+    backfill._write_pending(pending, tx)
+    monkeypatch.setattr(backfill, 'read_remote_artifact', lambda _, name: (public / name).read_bytes())
+    monkeypatch.setattr(backfill, '_publish', lambda *_: None)
+    monkeypatch.setattr(backfill, 'verify_remote', lambda *_: None)
+    backfill._apply(cfg, json.loads(wf_raw), pending, tx)
+    assert not pending.exists()
+    assert (tmp_path / 'workflow.json').read_text() == wf_raw
+
+
+def test_diverged_attention_remote_patches_live_origin_without_leaking_local_draft(tmp_path, monkeypatch):
+    """终审超时进入 attention 且本地已导出草稿、远端仍为 live 版时，分别就地修补送礼身份而不泄露本地草稿。"""
+    start, end = '2026-01-01T00:00:00+00:00', '2026-01-01T01:00:00+00:00'
+    gift = {'room_id': '1', 'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example_div', 'batch_index': 0,
+                                     'num': 1, 'price': 2000, 'coin_type': 'gold'}}
+    source = {'items': [('gift', end, {**gift, 'author': 'B***', 'identity_status': 'unresolved'})]}
+    resolved = {'items': [('gift', end, {**gift, 'author': 'Unmasked Viewer', 'sender_uid': '22', 'identity_status': 'uid'})]}
+    cfg = {'workspace': str(tmp_path), 'room_id': '1', 'start_utc': start, 'database': str(tmp_path / 'source.db'),
+           'local_only': False, 'remote': 'host:/archive/', 'url': 'https://example.test/archive/'}
+    (tmp_path / 'config.json').write_text(json.dumps(cfg))
+    wf_raw = json.dumps({'stage': 'attention', 'last_error': 'timeout'})
+    (tmp_path / 'workflow.json').write_text(wf_raw)
+    (tmp_path / 'state.json').write_text(json.dumps({'phase': 'completed', 'stop_intent': True}))
+
+    public = tmp_path / 'public'
+    public.mkdir()
+    local_snap = {'session_start': start, 'updated_at': end, 'phase': 'completed',
+                  'gift_summary': summarize_gifters(source), 'activity_summary': [], 'activity': [{'song': '本地草稿曲'}]}
+    (public / 'index.html').write_text('<main>本地草稿曲</main><section id="gift-summary">Old</section>')
+    (public / 'snapshot.json').write_text(json.dumps(local_snap, ensure_ascii=False))
+
+    remote_snap = {'session_start': start, 'updated_at': end, 'phase': 'live',
+                   'gift_summary': summarize_gifters(source), 'activity_summary': [], 'activity': []}
+    remote_store = {
+        'index.html': b'<main>live origin</main><section id="gift-summary">Old</section>',
+        'snapshot.json': json.dumps(remote_snap, ensure_ascii=False).encode(),
+    }
+
+    monkeypatch.setattr(backfill, 'load_config', lambda _: cfg)
+    monkeypatch.setattr(backfill, 'source_at_cutoff', lambda _: ({}, epoch(end), source))
+    monkeypatch.setattr(backfill, 'overlay_session_gift_identities', lambda *_a, **_kw: (resolved, {}))
+    monkeypatch.setattr(backfill, '_load_blind_box_assignments', lambda *_: {})
+    monkeypatch.setattr(backfill, 'read_remote_artifact', lambda _, name: remote_store[name])
+
+    def fake_verify(_cfg, public_dir=None, validation_only=False):
+        snap = json.loads((public_dir / 'snapshot.json').read_text())
+        if snap.get('phase') == 'live':
+            return {'valid': False, 'errors': ['completed_page_still_live']}
+        return {'valid': True, 'errors': []}
+
+    monkeypatch.setattr(backfill, 'verify_snapshot', fake_verify)
+    monkeypatch.setattr(backfill, '_publish', lambda _, tx: remote_store.update(
+        {k: v.encode() for k, v in tx['files'].items()}
+    ))
+    monkeypatch.setattr(backfill, 'verify_remote', lambda _: None)
+
+    # 干跑不发远端请求
+    with monkeypatch.context() as m:
+        m.setattr(backfill, 'read_remote_artifact', lambda *_: pytest.fail('干跑不应读取远端'))
+        assert backfill._session(
+            tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), False, (cfg['remote'], cfg['url']),
+        ) == 'would_publish'
+
+    assert backfill._session(
+        tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+    ) == 'published'
+
+    # 远端仅更新 gift_summary，仍保持 live 阶段且不泄露本地草稿曲
+    published_snap = json.loads(remote_store['snapshot.json'].decode())
+    assert published_snap['phase'] == 'live'
+    assert published_snap['activity'] == []
+    assert [r['name'] for r in published_snap['gift_summary']] == ['Unmasked Viewer']
+    assert 'Unmasked Viewer' in remote_store['index.html'].decode()
+    assert '本地草稿曲' not in remote_store['index.html'].decode()
+
+    # 本地也同步更新 gift_summary，保留本地草稿结构且不动 workflow.json
+    updated_local_snap = json.loads((public / 'snapshot.json').read_text())
+    assert updated_local_snap['phase'] == 'completed'
+    assert updated_local_snap['activity'] == [{'song': '本地草稿曲'}]
+    assert [r['name'] for r in updated_local_snap['gift_summary']] == ['Unmasked Viewer']
+    assert (tmp_path / 'workflow.json').read_text() == wf_raw
+
+    # 再次运行直接 unchanged（零额外发布）
+    assert backfill._session(
+        tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+    ) == 'unchanged'
+
+
+def test_diverged_attention_one_sided_changes_candidate_guards_and_pending_resume(tmp_path, monkeypatch):
+    """覆盖：单边变更跳过无变更端写入、_candidate_valid 精确放行与拒绝、pending 续跑及双端乐观锁。"""
+    start, end = '2026-01-01T00:00:00+00:00', '2026-01-01T01:00:00+00:00'
+    gift = {'room_id': '1', 'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example_one', 'batch_index': 0,
+                                     'num': 1, 'price': 2000, 'coin_type': 'gold'}}
+    source = {'items': [('gift', end, {**gift, 'author': 'B***', 'identity_status': 'unresolved'})]}
+    resolved = {'items': [('gift', end, {**gift, 'author': 'Unmasked Viewer', 'sender_uid': '22', 'identity_status': 'uid'})]}
+    cfg = {'workspace': str(tmp_path), 'room_id': '1', 'start_utc': start, 'database': str(tmp_path / 'source.db'),
+           'local_only': False, 'remote': 'host:/archive/', 'url': 'https://example.test/archive/'}
+    (tmp_path / 'config.json').write_text(json.dumps(cfg))
+    (tmp_path / 'workflow.json').write_text(json.dumps({'stage': 'attention'}))
+    (tmp_path / 'state.json').write_text(json.dumps({'phase': 'completed', 'stop_intent': True}))
+
+    public = tmp_path / 'public'
+    public.mkdir()
+    # 1) _candidate_valid 精确放行与负向拒绝
+    (public / 'snapshot.json').write_text(json.dumps({'phase': 'live'}))
+    monkeypatch.setattr(backfill, 'verify_snapshot', lambda *a, **kw: {'valid': False, 'errors': ['completed_page_still_live']})
+    assert backfill._candidate_valid(cfg, public, {'stage': 'attention'}) is True
+    assert backfill._candidate_valid(cfg, public, {'stage': 'completed'}) is False
+    (public / 'snapshot.json').write_text(json.dumps({'phase': 'completed'}))
+    assert backfill._candidate_valid(cfg, public, {'stage': 'attention'}) is False
+    (public / 'snapshot.json').write_text(json.dumps({'phase': 'live'}))
+    monkeypatch.setattr(
+        backfill, 'verify_snapshot',
+        lambda *a, **kw: {'valid': False, 'errors': ['completed_page_still_live', 'private_field:uid']},
+    )
+    assert backfill._candidate_valid(cfg, public, {'stage': 'attention'}) is False
+
+    # 2) 本地已是最新(unchanged)，但远端 live 仍滞后 -> 仅修补远端，不改本地草稿
+    merged = backfill._merged_gift_source(source, resolved)
+    local_snap_done = {'session_start': start, 'updated_at': end, 'phase': 'completed',
+                       'gift_summary': summarize_gifters(merged), 'activity_summary': [], 'activity': [{'song': '草稿'}]}
+    local_html_done = '<main>草稿</main>' + backfill.render_gifters(local_snap_done['gift_summary'])
+    (public / 'index.html').write_text(local_html_done)
+    (public / 'snapshot.json').write_text(json.dumps(local_snap_done, ensure_ascii=False))
+    local_before_bytes = {n: (public / n).read_bytes() for n in backfill.FILES}
+
+    remote_snap_old = {'session_start': start, 'updated_at': end, 'phase': 'live',
+                       'gift_summary': summarize_gifters(source), 'activity_summary': [], 'activity': []}
+    remote_store = {
+        'index.html': b'<main>live origin</main><section id="gift-summary">Old</section>',
+        'snapshot.json': json.dumps(remote_snap_old, ensure_ascii=False).encode(),
+    }
+    monkeypatch.setattr(backfill, 'load_config', lambda _: cfg)
+    monkeypatch.setattr(backfill, 'source_at_cutoff', lambda _: ({}, epoch(end), source))
+    monkeypatch.setattr(backfill, 'overlay_session_gift_identities', lambda *_a, **_kw: (resolved, {}))
+    monkeypatch.setattr(backfill, '_load_blind_box_assignments', lambda *_: {})
+    monkeypatch.setattr(backfill, 'read_remote_artifact', lambda _, name: remote_store[name])
+    monkeypatch.setattr(
+        backfill, 'verify_snapshot',
+        lambda _c, public_dir=None, validation_only=False: (
+            {'valid': False, 'errors': ['completed_page_still_live']}
+            if json.loads((public_dir / 'snapshot.json').read_text()).get('phase') == 'live'
+            else {'valid': True, 'errors': []}
+        ),
+    )
+    pub_calls = []
+    monkeypatch.setattr(backfill, '_publish', lambda _, tx: (
+        pub_calls.append(tx), remote_store.update({k: v.encode() for k, v in tx['files'].items()}),
+    ))
+    monkeypatch.setattr(backfill, 'verify_remote', lambda _: None)
+
+    assert backfill._session(
+        tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+    ) == 'published'
+    assert len(pub_calls) == 1
+    assert [r['name'] for r in json.loads(remote_store['snapshot.json'].decode())['gift_summary']] == ['Unmasked Viewer']
+    assert all((public / n).read_bytes() == local_before_bytes[n] for n in backfill.FILES)
+
+    # 3) 远端已是最新(unchanged)，但本地滞后 -> 不调用 _publish，直接更新本地
+    local_snap_old = {**local_snap_done, 'gift_summary': summarize_gifters(source)}
+    (public / 'index.html').write_text('<main>草稿</main><section id="gift-summary">Old</section>')
+    (public / 'snapshot.json').write_text(json.dumps(local_snap_old, ensure_ascii=False))
+    pub_calls.clear()
+    assert backfill._session(
+        tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+    ) == 'published'
+    assert pub_calls == []
+    assert [r['name'] for r in json.loads((public / 'snapshot.json').read_text())['gift_summary']] == ['Unmasked Viewer']
+
+    # 4) 分叉 pending 续跑与双端乐观锁拦截
+    (public / 'index.html').write_text('<main>草稿</main><section id="gift-summary">Old</section>')
+    (public / 'snapshot.json').write_text(json.dumps(local_snap_old, ensure_ascii=False))
+    remote_store['index.html'] = b'<main>live origin</main><section id="gift-summary">Old</section>'
+    remote_store['snapshot.json'] = json.dumps(remote_snap_old, ensure_ascii=False).encode()
+    with monkeypatch.context() as m:
+        m.setattr(backfill, '_publish', lambda *_: (_ for _ in ()).throw(OSError('interrupted')))
+        with pytest.raises(OSError):
+            backfill._session(
+                tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+            )
+    pending = tmp_path / 'identity_remote_pending.json'
+    assert pending.is_file()
+    # 本地文件被篡改 -> 拦截
+    saved_local_html = (public / 'index.html').read_bytes()
+    (public / 'index.html').write_bytes(b'tampered local')
+    with pytest.raises(ValueError, match='页面在回填后另有修改'):
+        backfill._session(
+            tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+        )
+    (public / 'index.html').write_bytes(saved_local_html)
+    # 远端文件被篡改 -> 拦截
+    saved_remote_html = remote_store['index.html']
+    remote_store['index.html'] = b'tampered remote'
+    with pytest.raises(ValueError, match='远端页面已另有修改'):
+        backfill._session(
+            tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+        )
+    remote_store['index.html'] = saved_remote_html
+    # 恢复后正常续跑完成并清理 pending
+    assert backfill._session(
+        tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, (cfg['remote'], cfg['url']),
+    ) == 'published'
+    assert not pending.exists()

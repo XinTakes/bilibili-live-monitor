@@ -11,6 +11,7 @@ from pathlib import Path
 
 # 改动来源投影、身份叠加、汇总、渲染或验证规则时递增。
 POLICY_VERSION = 2
+ACCOUNTING_MISMATCH = 'skipped_accounting_mismatch'
 _HEX = re.compile(r'[0-9a-f]{64}')
 
 
@@ -81,18 +82,23 @@ class Freshness:
     def _token(self, key):
         return hmac.digest(self.key, encoded(key), 'sha256').hex()
 
-    def matches(self, session, basis, maps):
+    def outcome(self, session, basis, maps):
         record = self._read(self._path(session)) if self.has_key else None
-        basis_tag = self._token(basis)
-        if not isinstance(record, dict) or record.get('policy') != POLICY_VERSION or record.get('basis') != basis_tag:
-            return False
+        if not isinstance(record, dict) or record.get('policy') != POLICY_VERSION:
+            return None
+        outcome = record.get('outcome', 'fresh')
+        if outcome not in ('fresh', ACCOUNTING_MISMATCH):
+            return None
+        basis_tag = self._basis_tag(basis, outcome)
+        if record.get('basis') != basis_tag:
+            return None
         deps = record.get('deps')
         if not isinstance(deps, list) or len(deps) != len(maps):
-            return False
+            return None
         selected = []
         for tokens, mapping in zip(deps, maps, strict=True):
             if not isinstance(tokens, list) or any(not isinstance(t, str) or not _HEX.fullmatch(t) for t in tokens):
-                return False
+                return None
             if not tokens:
                 selected.append([])
                 continue
@@ -102,21 +108,33 @@ class Freshness:
             index = self.indexes[ident][1]
             selected.append([index.get(token) for token in tokens])
         seal = record.get('seal')
-        return (isinstance(seal, str) and _HEX.fullmatch(seal) is not None
-                and hmac.compare_digest(self._token([POLICY_VERSION, basis_tag, deps, selected]), seal))
+        if (isinstance(seal, str) and _HEX.fullmatch(seal) is not None
+                and hmac.compare_digest(self._token([POLICY_VERSION, basis_tag, deps, selected]), seal)):
+            return outcome
+        return None
 
-    def remember(self, session, basis, maps, accesses):
+    def matches(self, session, basis, maps):
+        return self.outcome(session, basis, maps) == 'fresh'
+
+    def _basis_tag(self, basis, outcome):
+        # 保持旧成功收据可用；保守跳过的原因进入独立的指纹输入。
+        return self._token(basis if outcome == 'fresh' else [outcome, basis])
+
+    def remember(self, session, basis, maps, accesses, *, outcome='fresh'):
+        if outcome not in ('fresh', ACCOUNTING_MISMATCH):
+            raise ValueError('无效的回填缓存结果')
         pairs = [sorted((self._token(key), mapping.get(key)) for key in keys)
                  for mapping, keys in zip(maps, accesses, strict=True)]
         deps = [[token for token, _ in group] for group in pairs]
         values = [[value for _, value in group] for group in pairs]
-        basis_tag = self._token(basis)
+        basis_tag = self._basis_tag(basis, outcome)
         if not self.has_key:
             write_private_json(self.secret_path, self.secret)
             self.has_key = True
         write_private_json(self._path(session), {
             'policy': POLICY_VERSION, 'basis': basis_tag, 'deps': deps,
             'seal': self._token([POLICY_VERSION, basis_tag, deps, values]),
+            **({'outcome': outcome} if outcome != 'fresh' else {}),
         })
 
 

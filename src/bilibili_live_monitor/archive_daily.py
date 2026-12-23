@@ -19,6 +19,27 @@ class ArchiveWriterBusy(BlockingIOError):
     """已有归档持锁；周期任务可明确skip，而非吞掉其他IO错误。"""
 
 
+def _failure(item, error):
+    result = {'source': item['source'], 'status': 'failed', 'error': str(error),
+              'original_present': Path(item['source']).exists()}
+    stderr = getattr(error, 'stderr', None)
+    if stderr:
+        result['stderr'] = stderr.decode(errors='replace') if isinstance(stderr, bytes) else stderr
+    return result
+
+
+def _trash_verified(item, result):
+    started = time.monotonic()
+    try:
+        result.update(archive.cleanup(item, permanent=False))
+        if Path(item['source']).exists():
+            raise ValueError('Trash返回成功但原片仍存在')
+        archived_input(item['legacy_row'])
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
+        result = {**result, **_failure(item, error)}
+    return {**result, 'seconds': round(result['seconds'] + time.monotonic() - started, 3)}
+
+
 def plan(roots):
     items = {}
     references = {}
@@ -64,21 +85,18 @@ def process(item, locks, *, trash_originals):
         retained = archive.original_retained(item['source'])
         if retained:
             result['original_retained'] = True
-        if trash_originals and not retained:
-            result.update(archive.cleanup(item, permanent=False))
-            if Path(item['source']).exists():
-                raise ValueError('Trash返回成功但原片仍存在')
-            archived_input(item['legacy_row'])
         result['archive_bytes'] = file_stat(target)['size']
         result['source_bytes'] = item['source_stat']['size']
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
-        result = {'source': item['source'], 'status': 'failed', 'error': str(error),
-                  'original_present': Path(item['source']).exists()}
-        stderr = getattr(error, 'stderr', None)
-        if stderr:
-            result['stderr'] = stderr.decode(errors='replace') if isinstance(stderr, bytes) else stderr
+        result = _failure(item, error)
     result['seconds'] = round(time.monotonic() - started, 3)
+    if trash_originals and _can_trash(result):
+        return _trash_verified(item, result)
     return result
+
+
+def _can_trash(result):
+    return result['status'] in ('archived', 'already_archived') and not result.get('original_retained')
 
 
 def run(roots, *, execute=False, workers=5, trash_originals=False, report_dir=None, max_files=None,
@@ -140,14 +158,23 @@ def run(roots, *, execute=False, workers=5, trash_originals=False, report_dir=No
             return state
 
         checkpoint()
+        cleanup_queue = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(process, item, locks, trash_originals=trash_originals) for item in pending]
+            futures = {pool.submit(process, item, locks, trash_originals=False): item for item in pending}
             for future in as_completed(futures):
                 result = future.result()
                 results.append(result)
                 checkpoint()
+                if trash_originals and _can_trash(result):
+                    cleanup_queue.append((len(results) - 1, futures[future]))
+                    continue
                 prefix = 'WARNING ' if result.get('warning') else ''
                 print(prefix + json.dumps(result, ensure_ascii=False), flush=True)
+        # 后续分段会回读前序原片的解码参数。等所有读取结束，再在同一组锁内清理。
+        for index, item in cleanup_queue:
+            result = results[index] = _trash_verified(item, results[index])
+            checkpoint()
+            print(json.dumps(result, ensure_ascii=False), flush=True)
         return checkpoint(complete=True)
 
 
