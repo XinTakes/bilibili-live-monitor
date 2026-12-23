@@ -129,6 +129,46 @@ def _write_pending(path, data):
             Path(temp.name).unlink(missing_ok=True)
 
 
+def _candidate_valid(config, staged, workflow):
+    report = verify_snapshot(config, public_dir=staged, validation_only=True)
+    if report['valid']:
+        return True
+    if workflow.get('stage') == 'attention':
+        try:
+            snap = json.loads((staged / 'snapshot.json').read_text())
+        except (OSError, ValueError):
+            return False
+        if snap.get('phase') == 'live' and report.get('errors') == ['completed_page_still_live']:
+            return True
+    return False
+
+
+def _patch_artifacts(page_text, snapshot, merged, cutoff):
+    previous = snapshot['gift_summary']
+    gifts, activity = _recompute_summaries(snapshot, merged, cutoff)
+    for key in ('gift_count', 'gift_count_unknown', 'value_yuan', 'amount_unknown'):
+        if len({round(sum(row.get(key, 0) for row in rows), 3)
+                for rows in (gifts, previous)}) != 1:
+            return 'skipped_accounting_mismatch', None
+    for old, new in zip(snapshot['activity_summary'], activity, strict=True):
+        if any(old.get(key) != new.get(key) for key in ACCOUNTING):
+            return 'skipped_accounting_mismatch', None
+    # Only take identity metrics from the recomputation; preserve existing time/amount rules.
+    activity = [{**old, **{key: new[key] for key in ('gift_users', 'gift_users_unknown_events')}}
+                for old, new in zip(snapshot['activity_summary'], activity, strict=True)]
+    if previous == gifts and snapshot['activity_summary'] == activity:
+        return 'unchanged', None
+    try:
+        page = _update_html(page_text, snapshot, gifts, activity)
+    except (ValueError, StopIteration):
+        return 'skipped_incompatible_html', None
+    return 'patched', {
+        'index.html': page,
+        'snapshot.json': json.dumps({**snapshot, 'gift_summary': gifts, 'activity_summary': activity},
+                                    ensure_ascii=False, separators=(',', ':')),
+    }
+
+
 def _apply(config, workflow, pending, transaction):
     workspace = pending.parent
     public = workspace / 'public'
@@ -136,13 +176,17 @@ def _apply(config, workflow, pending, transaction):
         raise ValueError('发布地址已变化，不能自动续跑')
     if transaction['config_hash'] != _hash((workspace / 'config.json').read_bytes()):
         raise ValueError('配置已变化，不能自动续跑')
+    local_before = transaction.get('local_before', transaction['before'])
+    local_files = transaction.get('local_files', transaction['files'])
     for name in FILES:
-        old = transaction['before'][name]
-        new = _hash(transaction['files'][name].encode())
-        if _hash((public / name).read_bytes()) not in {old, new}:
+        old_local = local_before[name]
+        new_local = _hash(local_files[name].encode())
+        if _hash((public / name).read_bytes()) not in {old_local, new_local}:
             raise ValueError('页面在回填后另有修改，不能自动覆盖')
+        old_remote = transaction['before'][name]
+        new_remote = _hash(transaction['files'][name].encode())
         remote = _hash(read_remote_artifact(config, name))
-        if remote not in {old, new}:
+        if remote not in {old_remote, new_remote}:
             raise ValueError('远端页面已另有修改，不能自动覆盖')
     with tempfile.TemporaryDirectory(dir=workspace) as directory:
         staged_workspace = Path(directory)
@@ -150,13 +194,21 @@ def _apply(config, workflow, pending, transaction):
         staged.mkdir()
         for name in FILES:
             (staged / name).write_bytes(transaction['files'][name].encode())
-        report = verify_snapshot(config, public_dir=staged, validation_only=True)
-        if not report['valid']:
+        if not _candidate_valid(config, staged, workflow):
             raise ValueError('候选页面未通过本地校验')
-        _publish(config, transaction)
-        verify_remote({**config, 'workspace': str(staged_workspace)})
+        if local_files != transaction['files']:
+            staged_local = staged_workspace / 'local_public'
+            staged_local.mkdir()
+            for name in FILES:
+                (staged_local / name).write_bytes(local_files[name].encode())
+            if not verify_snapshot(config, public_dir=staged_local, validation_only=True)['valid']:
+                raise ValueError('候选页面未通过本地校验')
+        if any(transaction['before'][name] != _hash(transaction['files'][name].encode()) for name in FILES):
+            _publish(config, transaction)
+            verify_remote({**config, 'workspace': str(staged_workspace)})
     for name in FILES:
-        _atomic_write_bytes(public / name, transaction['files'][name].encode())
+        if local_before[name] != _hash(local_files[name].encode()):
+            _atomic_write_bytes(public / name, local_files[name].encode())
     if workflow.get('stage') != 'attention':
         workflow['final_artifacts'] = _compute_final_artifacts(workspace)
         atomic_json(workspace / 'workflow.json', workflow)
@@ -319,7 +371,6 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
         resolved, _ = overlay_session_gift_identities(source, names, md5, faces, assignments)
         # 与本地分支同一条解析管线：gift 之后叠加匿名弹幕实名（结果不影响礼物汇总，保持口径一致）。
         resolved, _ = overlay_session_danmaku_identities(resolved, names, crc_index)
-        previous = snapshot['gift_summary']
         # 公开页与私网页渲染同一份合并结果：昵称取自数仓，不再按场次筛名字。
         override_hash = _override_fingerprint(workspace)
         merged = _merged_gift_source(source, resolved)
@@ -330,38 +381,62 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
             logging.getLogger(__name__).warning('人工归属未能应用，按自动归属继续：%s', workspace.name)
             override_fallback = True
             fallbacks.append({'session': workspace.name, 'reason': 'invalid_override'})
-        gifts, activity = _recompute_summaries(snapshot, merged, cutoff)
-        for key in ('gift_count', 'gift_count_unknown', 'value_yuan', 'amount_unknown'):
-            if len({round(sum(row.get(key, 0) for row in rows), 3)
-                    for rows in (gifts, previous)}) != 1:
-                return 'skipped_accounting_mismatch'
-        for old, new in zip(snapshot['activity_summary'], activity, strict=True):
-            if any(old.get(key) != new.get(key) for key in ACCOUNTING):
-                return 'skipped_accounting_mismatch'
-        # Only take identity metrics from the recomputation; preserve existing time/amount rules.
-        activity = [{**old, **{key: new[key] for key in ('gift_users', 'gift_users_unknown_events')}}
-                    for old, new in zip(snapshot['activity_summary'], activity, strict=True)]
-        if previous == gifts and snapshot['activity_summary'] == activity:
+        local_bytes = {name: (public / name).read_bytes() for name in FILES}
+        local_before = {name: _hash(data) for name, data in local_bytes.items()}
+        local_status, local_files = _patch_artifacts(
+            local_bytes['index.html'].decode(), snapshot, merged, cutoff,
+        )
+        if local_status in ('skipped_accounting_mismatch', 'skipped_incompatible_html'):
+            return local_status
+        if local_status == 'unchanged' and not (stage == 'attention' and execute):
             return 'unchanged'
-        before = {name: _hash((public / name).read_bytes()) for name in FILES}
-        try:
-            page = _update_html((public / 'index.html').read_bytes().decode(), snapshot, gifts, activity)
-        except (ValueError, StopIteration):
-            return 'skipped_incompatible_html'
         if not execute:
             return 'would_publish'
-        files = {'index.html': page,
-                 'snapshot.json': json.dumps({**snapshot, 'gift_summary': gifts, 'activity_summary': activity},
-                                             ensure_ascii=False, separators=(',', ':'))}
+        if local_status == 'unchanged':
+            local_files = {name: data.decode() for name, data in local_bytes.items()}
+        before = local_before
+        files = local_files
+        extra_tx = {}
+        if stage == 'attention':
+            # 终审超时进入 attention 时，本地 public 可能已导出离线草稿而远端仍停留在直播末版；
+            # 按远端现网副本独立就地修补送礼身份，不把未完成终审的本地草稿覆盖到公开页。
+            remote_bytes = {name: read_remote_artifact(config, name) for name in FILES}
+            remote_before = {name: _hash(data) for name, data in remote_bytes.items()}
+            if remote_before == local_before:
+                if local_status == 'unchanged':
+                    return 'unchanged'
+            else:
+                remote_snap = json.loads(remote_bytes['snapshot.json'].decode())
+                remote_html = remote_bytes['index.html'].decode()
+                remote_status, remote_files = _patch_artifacts(remote_html, remote_snap, merged, cutoff)
+                if remote_status in ('skipped_accounting_mismatch', 'skipped_incompatible_html'):
+                    return remote_status
+                if remote_status == 'unchanged':
+                    if local_status == 'unchanged':
+                        return 'unchanged'
+                    remote_files = {'index.html': remote_html, 'snapshot.json': remote_bytes['snapshot.json'].decode()}
+                before = remote_before
+                files = remote_files
+                extra_tx = {'local_before': local_before, 'local_files': local_files}
         transaction = {'identity_projection': IDENTITY_PROJECTION, 'target': [config['remote'], config['url']],
                        'override_hash': override_hash, 'override_fallback': override_fallback,
-                       'before': before, 'files': files,
+                       'before': before, 'files': files, **extra_tx,
                        'config_hash': _hash(cfg_path.read_bytes())}
         with tempfile.TemporaryDirectory(dir=workspace) as directory:
+            staged_root = Path(directory)
+            staged_remote = staged_root / 'remote'
+            staged_remote.mkdir()
             for name, text in files.items():
-                (Path(directory) / name).write_bytes(text.encode())
-            if not verify_snapshot(config, public_dir=Path(directory), validation_only=True)['valid']:
+                (staged_remote / name).write_bytes(text.encode())
+            if not _candidate_valid(config, staged_remote, workflow):
                 raise ValueError('候选页面未通过本地校验')
+            if local_files != files:
+                staged_local = staged_root / 'local'
+                staged_local.mkdir()
+                for name, text in local_files.items():
+                    (staged_local / name).write_bytes(text.encode())
+                if not verify_snapshot(config, public_dir=staged_local, validation_only=True)['valid']:
+                    raise ValueError('候选页面未通过本地校验')
         _write_pending(pending, transaction)
         _apply(config, workflow, pending, transaction)
         return 'published'

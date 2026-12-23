@@ -5,6 +5,7 @@
 - 解耦离线 AI 终审完成状态与数仓事件入库/页面身份回填：`warehouse sync`、`warehouse backfill-pages` 与 `warehouse backfill-remote-pages` 放行「`stage == "attention"` 且 `state.json` 已下播封口（`phase == "completed"` 或 `stop_intent == true`）」的场次，继续拒绝未封口（`phase == "live"`）或进行中场次。
 - `attention` 场次入库时不将 `transcript_basis` 标为 `finalized_music` / `finalized_talk`；日后若人工补齐终审并转为 `completed`，下一次 `sync` 在封口范围不变时原地刷新 `fact_transcripts` 与 `transcript_basis`，不动已入库的 `fact_events`。
 - 本地与远端回填对 `attention` 场次先核对既有快照是否通过原生校验（截点过期等未通过项记 `skipped_unverified` 跳过），且回填成功后不写 `workflow.json` 的 `final_artifacts`，避免干扰后续人工恢复终审。
+- 当 `attention` 场次因 `offline_review` 在本地导出草稿而远端仍停留在下播末版（`phase == "live"`）时，`warehouse_remote_backfill` 以远端现网页面为基底独立就地修补 `gift_summary` 与区间送礼人数，并同步更新本地快照，不把未完成终审的本地草稿覆盖到公开页。
 
 ## 早期 WAV 音频归档为 Opus
 
