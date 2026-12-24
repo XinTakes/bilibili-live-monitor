@@ -3,6 +3,7 @@
 from .gift_value import gift_text, integer
 
 COMMAND = 'REVENUE_DISPLAY_EFFECT'
+GUARD_COMMAND = 'USER_TOAST_MSG_V2'
 
 
 def _object(value):
@@ -16,9 +17,32 @@ def _order(value):
     return value if value.isascii() and value.isdecimal() and value.strip('0') else None
 
 
-def interactive_gift_rows(raw, items, room_id):
+def guard_orders(raw):
+    """大航海付款单号；同一单另发的展示特效不是第二笔礼物。"""
+    orders = set()
+    for _, command, packet in raw:
+        if command != GUARD_COMMAND:
+            continue
+        data = _object(_object(packet).get('data'))
+        orders.add(_order(_object(data.get('pay_info')).get('payflow_id')))
+    return orders - {None}
+
+
+def guard_display_times(raw, items, room_id):
+    """旧口径曾计为礼物、现按大航海单号去掉的特效接收时间，供核对旧快照件数。"""
+    orders = guard_orders(raw)
+    return [at for _, at, item in _effect_rows(raw, items, room_id, set())
+            if _order(item['gift']['event_id']) in orders]
+
+
+def interactive_gift_rows(raw, items, room_id, *, known_guard_orders=()):
+    yield from _effect_rows(raw, items, room_id, guard_orders(raw) | set(known_guard_orders))
+
+
+def _effect_rows(raw, items, room_id, excluded):
     # Ordinary order records win when both streams carry the same transaction.
     seen = {_order(_object(item.get('gift')).get('event_id')) for kind, _, item in items if kind == 'gift'}
+    seen |= excluded
     for at, command, packet in raw:
         if command != COMMAND:
             continue

@@ -408,3 +408,52 @@ def test_interactive_gift_invalidates_old_receipt_without_bumping_policy(archive
     res = run(execute=False)
     assert res['counts']['fresh'] == 0
     assert res['counts']['skipped_accounting_mismatch'] == 1
+
+
+@pytest.mark.parametrize('packed', [False, True])
+def test_snapshot_with_double_counted_guard_is_skipped_without_aborting(archive, monkeypatch, packed):
+    source, _warehouse, page, _cache, run = archive
+    if packed:
+        original = bf._SummaryInput.fingerprint_and_source
+
+        def through_evidence(self, *, decode=True):
+            digest, data = original(self, decode=decode)
+            return digest, data and bf._unpack_evidence(bf._pack_evidence(data, iso(START), START + 120))[0]
+
+        monkeypatch.setattr(bf._SummaryInput, 'fingerprint_and_source', through_evidence)
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 30, _interactive_packet('88005', name='舰长甲', price=198000))
+        _insert_raw(db, '123', START + 31, {'cmd': 'USER_TOAST_MSG_V2', 'data': {
+            'sender_uinfo': {'uid': 9001}, 'guard_info': {'guard_level': 3, 'start_time': int(START + 30)},
+            'pay_info': {'payflow_id': '88005', 'price': 198000, 'num': 1, 'unit': '月'}}})
+    path = page / 'public/snapshot.json'
+    snap = json.loads(path.read_text())
+    snap['session_summary']['gift_count'] = 2
+    path.write_text(json.dumps(snap, ensure_ascii=False))
+    before = path.read_bytes()
+    assert run(execute=True)['counts']['skipped_accounting_mismatch'] == 1
+    assert path.read_bytes() == before
+    snap['session_summary']['gift_count'] = 3
+    path.write_text(json.dumps(snap, ensure_ascii=False))
+    with pytest.raises(ValueError, match='回填后礼物件数不守恒'):
+        run(execute=False)
+
+
+def test_guard_display_dedup_matches_between_source_readers(archive):
+    from bilibili_live_monitor.session_source import read_source
+
+    source = archive[0]
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 30, _interactive_packet('88006'))
+        _insert_raw(db, '123', START + 31, _interactive_packet('88007'))
+        _insert_raw(db, '123', START + 32, {'cmd': 'USER_TOAST_MSG_V2', 'data': {'pay_info': {'payflow_id': '88006'}}})
+    config = {'room_id': '123', 'start_utc': iso(START)}
+    with sqlite3.connect(source) as db:
+        fast = bf._SummaryInput(db, config, START + 120, False).fingerprint_and_source()[1]
+    slow = read_source(source, '123', iso(START))
+
+    def effects(data):
+        return [item['gift']['event_id'] for kind, _, item in data['items']
+                if kind == 'gift' and item['gift']['event_type'] == 'REVENUE_DISPLAY_EFFECT']
+
+    assert effects(fast) == effects(slow) == ['interactive_pay:88007']
