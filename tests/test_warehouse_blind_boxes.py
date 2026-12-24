@@ -155,6 +155,8 @@ def test_page_overlay_loads_same_assignment_from_warehouse(tmp_path):
         db.execute('CREATE TABLE v_resolved_events(session_key, source_ref, resolved_uid, resolution_basis)')
         db.execute('INSERT INTO dim_sessions VALUES (?, ?, ?, ?)', ('s1', str(source_db.resolve()), START, START + 60))
         db.execute("INSERT INTO v_resolved_events VALUES ('s1', 'raw:2:0', 42, 'blind_box_rank_window')")
+        db.execute('CREATE TABLE fact_events(session_key, inferred_uid, inference_method)')
+        db.execute("INSERT INTO fact_events VALUES ('s1', 42, 'blind_box_rank_window')")
     config = {'workflow_key': 's1', 'database': str(source_db), 'room_id': '1',
               'start_utc': datetime.fromtimestamp(START, timezone.utc).isoformat()}
     assert _load_blind_box_assignments(warehouse, config, START + 25) is None
@@ -165,6 +167,20 @@ def test_page_overlay_loads_same_assignment_from_warehouse(tmp_path):
     result, _ = overlay_session_gift_identities(source, {42: '灰头'}, {}, {}, identities)
     assert result['items'][0][2]['sender_uid'] == '42'
     assert 'sender_uid' not in item
+
+
+def test_sessions_without_candidates_skip_the_global_identity_view(tmp_path):
+    source_db, warehouse = tmp_path / 'source.db', tmp_path / 'warehouse.db'
+    sqlite3.connect(source_db).close()
+    # 故意不建 v_resolved_events：没有归属候选时不得查询这个需要全局聚合的视图。
+    with sqlite3.connect(warehouse) as db:
+        db.execute('CREATE TABLE dim_sessions(session_key, source_db_path, start_ts, cutoff_ts)')
+        db.execute('CREATE TABLE fact_events(session_key, inferred_uid, inference_method)')
+        db.execute('INSERT INTO dim_sessions VALUES (?, ?, ?, ?)', ('s1', str(source_db.resolve()), START, START + 60))
+        db.execute("INSERT INTO fact_events VALUES ('s1', NULL, 'blind_box_rank_window')")
+    config = {'workflow_key': 's1', 'database': str(source_db), 'room_id': '1',
+              'start_utc': datetime.fromtimestamp(START, timezone.utc).isoformat()}
+    assert _load_blind_box_assignments(warehouse, config, START + 60) == {}
 
 
 def test_page_overlay_does_not_name_first_rank_guesses(monkeypatch):
@@ -406,6 +422,8 @@ def test_page_overlay_loads_rank_medal_assignment_from_warehouse(tmp_path):
         db.execute('CREATE TABLE v_resolved_events(session_key, source_ref, resolved_uid, resolution_basis)')
         db.execute('INSERT INTO dim_sessions VALUES (?, ?, ?, ?)', ('s1', str(source_db.resolve()), START, START + 60))
         db.execute("INSERT INTO v_resolved_events VALUES ('s1', 'raw:2:0', 42, 'blind_box_rank_medal')")
+        db.execute('CREATE TABLE fact_events(session_key, inferred_uid, inference_method)')
+        db.execute("INSERT INTO fact_events VALUES ('s1', 42, 'blind_box_rank_medal')")
     config = {'workflow_key': 's1', 'database': str(source_db), 'room_id': '1',
               'start_utc': datetime.fromtimestamp(START, timezone.utc).isoformat()}
     assert _load_blind_box_assignments(warehouse, config, START + 60) == {('test-2', 0): 42}
