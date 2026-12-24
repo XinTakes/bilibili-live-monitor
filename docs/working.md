@@ -4,6 +4,7 @@
 
 - 周期占比对已封口的 `attention` 场次同样套用数仓盲盒归属，判断与数仓入库共用 `session_sealed_for_warehouse`；未封口、缺少 `state.json` 的场次保留原口径。
 - `REVENUE_DISPLAY_EFFECT` 的订单号与同房间 `USER_TOAST_MSG_V2` 付款单号相同时，是大航海的展示特效，不再计为第二笔礼物；独立互动礼物照常计入。
+- 旧快照若把大航海特效另计一件，页面回填记 `skipped_accounting_mismatch` 并保留原页，不中止整轮；其他件数偏差仍报错。
 - 回填收据策略版本升至 3，旧的金额不符收据会重新核算。
 
 ## 数仓入库与身份回填支持已封口 attention 场次
