@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 # 改动来源投影、身份叠加、汇总、渲染或验证规则时递增。
-POLICY_VERSION = 2
+POLICY_VERSION = 3
 ACCOUNTING_MISMATCH = 'skipped_accounting_mismatch'
 _HEX = re.compile(r'[0-9a-f]{64}')
 

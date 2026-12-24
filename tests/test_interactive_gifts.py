@@ -41,3 +41,34 @@ def test_session_gift_stream_counts_interactive_orders_once(tmp_path):
         assert hidden['author'] == '神秘人'
         assert hidden['sender_uid'] is None
         assert hidden['gift']['sender_uid'] is None
+
+
+def test_guard_display_effect_is_not_a_second_payment(tmp_path):
+    path = tmp_path / 'monitor.sqlite3'
+    toast = {'data': {'sender_uinfo': {'uid': 23456}, 'guard_info': {'guard_level': 3, 'start_time': 1},
+                      'pay_info': {'payflow_id': '123', 'price': 198000, 'num': 1, 'unit': '月'}}}
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE raw_events (id INTEGER PRIMARY KEY, room_id TEXT, received_utc TEXT, command TEXT, data TEXT)')
+        db.execute('CREATE TABLE timeline (id INTEGER PRIMARY KEY, room_id TEXT, at_utc TEXT, kind TEXT, data TEXT)')
+        db.executemany('INSERT INTO raw_events (room_id, received_utc, command, data) VALUES (?, ?, ?, ?)', [
+            # 特效先于付款回执到达；另一房间的同号回执不参与去重。
+            ('42', AT, 'REVENUE_DISPLAY_EFFECT', json.dumps(packet('123'))),
+            ('42', AT, 'REVENUE_DISPLAY_EFFECT', json.dumps(packet('124'))),
+            ('42', AT, 'USER_TOAST_MSG_V2', json.dumps(toast)),
+            ('42', AT, 'USER_TOAST_MSG_V2', json.dumps({'data': {'pay_info': None}})),
+            ('43', AT, 'USER_TOAST_MSG_V2', json.dumps({'data': {'pay_info': {'payflow_id': '124'}}}))])
+        guard = {'sender_uid': '23456', 'gift': {'event_type': 'GUARD_BUY', 'guard_level': 3, 'num': 1, 'guard_price_gold': 198000,
+                 'sender_uid': '23456', 'gift_name': '舰长'}}
+        db.execute('INSERT INTO timeline (room_id, at_utc, kind, data) VALUES (?, ?, ?, ?)',
+                   ('42', AT, 'gift', json.dumps(guard)))
+    for filters in ({}, {'raw_commands': ('WATCHED_CHANGE',), 'item_json_kinds': ('gift',)},
+                    {'raw_commands': ('WATCHED_CHANGE',), 'optional_raw_commands': ('USER_TOAST_MSG_V2',),
+                     'item_json_kinds': ('gift',)}):
+        source = read_source(path, '42', START, END, **filters)
+        effects = [item['gift']['event_id'] for _, _, item in source['items']
+                   if item['gift']['event_type'] == 'REVENUE_DISPLAY_EFFECT']
+        assert effects == ['interactive_pay:124']
+        assert aggregate_metrics(scope_source(source, START, epoch(END)), epoch(START), epoch(END), set())['amount'] == 1197.9
+    # 内部去重不让调用方看到未请求解码的回执。
+    source = read_source(path, '42', START, END, raw_commands=('WATCHED_CHANGE',), item_json_kinds=('gift',))
+    assert all(data == {} for _, command, data in source['raw'] if command == 'USER_TOAST_MSG_V2')

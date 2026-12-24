@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .gift_value import gift_text, integer
 from .interactive_gifts import COMMAND as INTERACTIVE_GIFT_COMMAND
-from .interactive_gifts import interactive_gift_rows
+from .interactive_gifts import GUARD_COMMAND, guard_orders, interactive_gift_rows
 from .time_utils import epoch
 
 
@@ -101,6 +101,19 @@ def guard_toasts_between(index, lower, upper):
     return rows[bisect_left(stamps, lower):bisect_right(stamps, upper)]
 
 
+def _undecoded_guard_orders(db, room_id, start, end):
+    """调用方未要求解码大航海回执时，单独取付款单号去重，不改变返回的 raw 载荷。"""
+    packets = []
+    for at, data in db.execute(
+        'SELECT received_utc,data FROM raw_events WHERE room_id=? AND received_utc>=? AND received_utc<? '
+        'AND command=?', (room_id, start, end, GUARD_COMMAND)):
+        try:
+            packets.append((at, GUARD_COMMAND, json.loads(data)))
+        except (ValueError, TypeError):
+            continue
+    return guard_orders(packets)
+
+
 def read_source(
     database: Path,
     room_id: str,
@@ -116,6 +129,7 @@ def read_source(
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
+        known_guard_orders = set()
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if transcript_inputs_only or 'raw_events' not in tables:
             raw = []
@@ -143,6 +157,8 @@ def read_source(
                         raise
                     packet = {}
                 raw.append((at, cmd, packet))
+            if GUARD_COMMAND not in decoded and any(cmd == INTERACTIVE_GIFT_COMMAND for _, cmd, _ in raw):
+                known_guard_orders = _undecoded_guard_orders(db, room_id, start, end)
 
         if 'timeline' not in tables:
             items = []
@@ -174,5 +190,5 @@ def read_source(
         if kind == 'gift' and isinstance(item.get('gift'), dict):
             item['text'] = gift_text(item['gift'], item.get('text', ''))
     if not transcript_inputs_only and (item_json_kinds is None or 'gift' in item_json_kinds):
-        items.extend(interactive_gift_rows(raw, items, room_id))
+        items.extend(interactive_gift_rows(raw, items, room_id, known_guard_orders=known_guard_orders))
     return {'raw': raw, 'items': enrich_guard_orders(raw, items), 'segments': segments}
