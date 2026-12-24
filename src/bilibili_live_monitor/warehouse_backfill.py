@@ -112,10 +112,10 @@ def _load_blind_box_assignments(
             return _blind_box_assignments(wh, db, config, cutoff)
 
 
-def _blind_box_assignments(wh, db, config, cutoff, *, prefilter=False):
+def _blind_box_assignments(wh, db, config, cutoff):
     scope = (_compute_session_key(config), str(Path(config['database']).resolve()))
     # 没有推断候选时不展开需要全局头像聚合的视图。
-    if prefilter and not wh.execute('''
+    if not wh.execute('''
         SELECT 1 FROM fact_events JOIN dim_sessions USING(session_key)
         WHERE session_key=? AND source_db_path=?
           AND inference_method IN ('blind_box_rank_window', 'blind_box_rank_medal')
@@ -792,7 +792,7 @@ def _process_single_session(
         with closing(open_readonly_sqlite(db_path)) as db:
             db.execute('PRAGMA temp_store=MEMORY')
             db.execute('BEGIN')
-            assignments = _blind_box_assignments(run.wh, db, config, cutoff, prefilter=True)
+            assignments = _blind_box_assignments(run.wh, db, config, cutoff)
             if assignments is None:
                 return {'status': 'skipped_warehouse_window_mismatch'}
             inputs = _SummaryInput(db, config, cutoff, bool(linked_maps))
