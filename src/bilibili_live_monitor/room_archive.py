@@ -130,6 +130,8 @@ def gift_scope_windows(sessions, windows, history):
 
 def archive_data(session_root, database, room_id, name, include_summaries=True, *, gift_share=None, now=None,
                  historical_windows=(), historical_root=None, history_sources=(), warehouse_database=None):
+    from .warehouse import session_sealed_for_warehouse
+
     root = Path(session_root).resolve()
     sessions, windows, coverage, offline_keys = [], [], [], set()
     warnings = 0
@@ -183,13 +185,21 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
                     # 整份离线文件验证后才纳入，避免部分解析结果抬高覆盖率。
                     staged_coverage = []
                     warnings += 1
-            selected[directory.name] = priority, row, staged_coverage, has_offline, (start, end), cfg
+            sealed = wf.get('stage') == 'completed'
+            if wf.get('stage') == 'attention':
+                try:
+                    sealed = session_sealed_for_warehouse(wf, read_object(root, directory / 'state.json'))
+                except (OSError, ValueError, TypeError, KeyError):
+                    warnings += 1
+            selected[directory.name] = (priority, row, staged_coverage, has_offline, (start, end),
+                                        cfg if sealed else None)
         except (OSError, ValueError, TypeError, KeyError):
             warnings += 1
     session_configs = {}
     for _, row, staged_coverage, has_offline, span, cfg in selected.values():
         sessions.append(row)
-        if row['status'] == 'completed' and cfg.get('database') and cfg.get('start_utc'):
+        # 只有已冻结截止点的场次才能套用数仓的盲盒归属。
+        if cfg and cfg.get('database') and cfg.get('start_utc'):
             if span in session_configs:
                 session_configs[span] = None
             else:

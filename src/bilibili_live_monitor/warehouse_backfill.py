@@ -31,7 +31,7 @@ from .activity_summary import gift_observations, summarize_gifters
 from .gift_identity_overrides import apply_gift_identity_overrides
 from .gift_value import gift_text, value_fields
 from .interactive_gifts import COMMAND as INTERACTIVE_GIFT_COMMAND
-from .interactive_gifts import interactive_gift_rows
+from .interactive_gifts import guard_display_times, interactive_gift_rows
 from .live_share import atomic_json
 from .live_share_control import load_config, state_at_cutoff
 from .live_share_control import verify_snapshot as _native_verify_snapshot
@@ -112,10 +112,10 @@ def _load_blind_box_assignments(
             return _blind_box_assignments(wh, db, config, cutoff)
 
 
-def _blind_box_assignments(wh, db, config, cutoff, *, prefilter=False):
+def _blind_box_assignments(wh, db, config, cutoff):
     scope = (_compute_session_key(config), str(Path(config['database']).resolve()))
     # 没有推断候选时不展开需要全局头像聚合的视图。
-    if prefilter and not wh.execute('''
+    if not wh.execute('''
         SELECT 1 FROM fact_events JOIN dim_sessions USING(session_key)
         WHERE session_key=? AND source_db_path=?
           AND inference_method IN ('blind_box_rank_window', 'blind_box_rank_medal')
@@ -655,6 +655,7 @@ class _SummaryInput:
                     if kind == 'gift' and isinstance(data.get('gift'), dict):
                         data['text'] = gift_text(data['gift'], data.get('text', ''))
                     source[group].append((kind, at_val, data))
+        source['guard_display_times'] = guard_display_times(source['raw'], source['items'], self.params[0])
         source['items'].extend(interactive_gift_rows(source['raw'], source['items'], self.params[0]))
         return result.hexdigest(), source
 
@@ -679,7 +680,8 @@ def _pack_evidence(source, start, cutoff):
     dan_by_key, dan_by_text = _danmaku_evidence(source)
     scoped = scope_source(source, start, cutoff)
     return [source['items'], gift(source['raw']), [dan_by_key, list(dan_by_text.items())],
-            gift(scoped['raw']), [row for row in scoped['raw'] if row[1] == 'USER_TOAST_MSG_V2']]
+            gift(scoped['raw']), [row for row in scoped['raw'] if row[1] == 'USER_TOAST_MSG_V2'],
+            source.get('guard_display_times', [])]
 
 
 def _unpack_evidence(packed):
@@ -687,9 +689,9 @@ def _unpack_evidence(packed):
         keys, fallback = rows
         return {'by_tid_batch': {tuple(k): v for k, v in keys}, 'all_gifts': fallback}
 
-    items, full_gift, dan, scoped_gift, guard_toasts = packed
+    items, full_gift, dan, scoped_gift, guard_toasts, display_times = packed
     by_key, by_text = dan
-    return ({'items': items, 'raw': guard_toasts, 'segments': []}, gift(full_gift),
+    return ({'items': items, 'raw': guard_toasts, 'segments': [], 'guard_display_times': display_times}, gift(full_gift),
             (by_key, {tuple(k): v for k, v in by_text}), gift(scoped_gift))
 
 
@@ -790,7 +792,7 @@ def _process_single_session(
         with closing(open_readonly_sqlite(db_path)) as db:
             db.execute('PRAGMA temp_store=MEMORY')
             db.execute('BEGIN')
-            assignments = _blind_box_assignments(run.wh, db, config, cutoff, prefilter=True)
+            assignments = _blind_box_assignments(run.wh, db, config, cutoff)
             if assignments is None:
                 return {'status': 'skipped_warehouse_window_mismatch'}
             inputs = _SummaryInput(db, config, cutoff, bool(linked_maps))
@@ -832,6 +834,8 @@ def _process_single_session(
             names, md5, faces, crc = tracked[3:]
             source, _ = overlay_session_gift_identities(source, names, md5, faces, evidence=gift_evidence)
             source, _ = overlay_session_danmaku_identities(source, names, crc, evidence=dan_evidence)
+        guard_display_count = sum(epoch(config['start_utc']) <= epoch(at) <= cutoff
+                                  for at in source.get('guard_display_times', ()))
         source = scope_source(source, config['start_utc'], cutoff)
         resolved, counters = overlay_session_gift_identities(source, *tracked[:3], assignments, evidence=scoped_evidence)
         # 人工归属与发布分支同源：无效文件按自动归属继续，并计入回退。
@@ -865,6 +869,9 @@ def _process_single_session(
         )
         if expected_count is not None and actual_count != expected_count:
             if interactive_count and actual_count - interactive_count == expected_count:
+                return skip_accounting_mismatch()
+            # 旧快照把大航海特效另计一件；金额也不同，不能只改明细，留待整场重建。
+            if guard_display_count and actual_count + guard_display_count == expected_count:
                 return skip_accounting_mismatch()
             raise ValueError(f'回填后礼物件数不守恒：期望 {expected_count}，实际 {actual_count}')
         # 旧页若需改金额，应重建整场快照；身份回填不能只改明细、留下旧曲线和总额。

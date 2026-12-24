@@ -461,3 +461,40 @@ def test_nested_and_unsorted_historical_windows_preserve_raw_entries(tmp_path):
                         now=datetime.fromisoformat('2026-01-02T00:30:00+08:00'))
     old = next(day for day in data['days'] if day['date'] == '2025-12-31')
     assert old['entries'] == 2
+
+
+@pytest.mark.parametrize('stage,state,usable', [
+    ('completed', None, True),
+    ('attention', {'phase': 'completed'}, True),
+    ('attention', {'stop_intent': True}, True),
+    ('attention', {'phase': 'live'}, False),
+    ('attention', None, False),
+    ('live', {'phase': 'completed'}, False),
+])
+def test_period_share_uses_warehouse_assignments_for_sealed_sessions(tmp_path, monkeypatch, stage, state, usable):
+    import bilibili_live_monitor.warehouse_backfill as backfill
+
+    root, db = fixture(tmp_path)
+    directory = root / ('a' * 24)
+    config = json.loads((directory / 'config.json').read_text())
+    (directory / 'config.json').write_text(json.dumps({**config, 'database': str(db)}))
+    (directory / 'workflow.json').write_text(json.dumps({'stage': stage}))
+    if state is not None:
+        (directory / 'state.json').write_text(json.dumps(state))
+    with sqlite3.connect(db) as conn:
+        conn.execute('INSERT INTO timeline(room_id,kind,at_utc,data) VALUES (?,?,?,?)', (
+            '1', 'gift', '2026-01-01T15:59:30+00:00', json.dumps({'identity_status': 'unresolved', 'gift': {
+                'event_type': 'SEND_GIFT', 'event_id': 'x', 'num': 1, 'coin_type': 'gold', 'total_coin': 1000}})))
+    seen = {}
+
+    def overlay(source, warehouse, windows, *, session_configs=None):
+        seen.update(session_configs)
+        return source
+
+    monkeypatch.setattr(backfill, 'overlay_archive_gift_identities', overlay)
+    data = archive_data(root, db, '1', '测试', warehouse_database=tmp_path / 'warehouse.sqlite3',
+                        gift_share={'enabled': True, 'uids': ['42']})
+    span = (epoch('2026-01-01T15:59:00+00:00'), epoch('2026-01-01T16:02:00+00:00'))
+    assert (span in seen) is usable
+    # 缺少封口状态时保留场次和金额，只是不套用推断归属。
+    assert len(data['sessions']) == 2

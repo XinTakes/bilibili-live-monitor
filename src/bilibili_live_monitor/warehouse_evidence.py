@@ -13,7 +13,7 @@ from .warehouse_freshness import digest, encoded
 _SLOTS = 64
 _MAX_PACKED = 24 * 2**20
 _MAX_BODY = 192 * 2**20
-_VERSION = 1
+_VERSION = 2
 
 
 class EvidenceCache:

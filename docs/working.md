@@ -1,5 +1,16 @@
 # 工作记录
 
+## 盲盒归属查询先筛候选
+
+- 读取盲盒归属一律先在数仓事件中确认有推断候选，再展开需要全局头像聚合的 `v_resolved_events`；没有候选的场次直接返回空结果。此前只有本地页回填这样做，周期归档每一场都重复做一次全局聚合。归属结果不变。
+
+## 周期送礼占比与大航海重复计价
+
+- 周期占比对已封口的 `attention` 场次同样套用数仓盲盒归属，判断与数仓入库共用 `session_sealed_for_warehouse`；未封口、缺少 `state.json` 的场次保留原口径。
+- `REVENUE_DISPLAY_EFFECT` 的订单号与同房间 `USER_TOAST_MSG_V2` 付款单号相同时，是大航海的展示特效，不再计为第二笔礼物；独立互动礼物照常计入。
+- 旧快照若把大航海特效另计一件，页面回填记 `skipped_accounting_mismatch` 并保留原页，不中止整轮；其他件数偏差仍报错。
+- 回填收据策略版本升至 3，旧的金额不符收据会重新核算。
+
 ## 数仓入库与身份回填支持已封口 attention 场次
 
 - 解耦离线 AI 终审完成状态与数仓事件入库/页面身份回填：`warehouse sync`、`warehouse backfill-pages` 与 `warehouse backfill-remote-pages` 放行「`stage == "attention"` 且 `state.json` 已下播封口（`phase == "completed"` 或 `stop_intent == true`）」的场次，继续拒绝未封口（`phase == "live"`）或进行中场次。
